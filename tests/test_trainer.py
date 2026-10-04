@@ -59,6 +59,20 @@ def test_history_shape(tiny_model_cfg, tiny_train_cfg) -> None:
     assert all(0 < v < 10 for v in h["step_loss"])
 
 
+def test_on_log_reports_window_mean_grad_norm(tiny_model_cfg, tiny_train_cfg) -> None:
+    _, (tl, vl) = _loaders(tiny_train_cfg)
+    model, opt = _model_and_opt(tiny_model_cfg, tiny_train_cfg)
+    logged: list[tuple[int, float]] = []
+    h = train(model, tl, vl, opt, tiny_train_cfg,
+              on_log=lambda step, step_loss, tokens_per_sec, grad_norm: logged.append((step, grad_norm)))
+    assert [step for step, _ in logged] == h["log_steps"]
+    previous = 0
+    for step, grad_norm in logged:
+        window = h["grad_norm"][previous:step]
+        assert grad_norm == pytest.approx(sum(window) / len(window))
+        previous = step
+
+
 def test_resume_is_exact(tmp_path: Path, tiny_model_cfg, tiny_train_cfg) -> None:
     ds_a, (tl_a, vl_a) = _loaders(tiny_train_cfg)
     model_a, opt_a = _model_and_opt(tiny_model_cfg, tiny_train_cfg)

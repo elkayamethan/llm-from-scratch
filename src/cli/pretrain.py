@@ -156,8 +156,8 @@ def main(argv: list[str] | None = None) -> None:
     def on_eval(step: int, train_loss: float, val_loss: float) -> None:
         print(f"step: {step}, train_loss: {train_loss:.4f}, val_loss: {val_loss:.4f}")
 
-    def on_log(global_step: int, step_loss: float, tokens_per_sec: float) -> None:
-        print(f"global_step: {global_step}, step_loss: {step_loss:.4f}, tokens_per_sec: {tokens_per_sec:,.0f}, peak memory allocated: {torch.cuda.max_memory_allocated() / 2**30 if device.type == 'cuda' else 'available only on CUDA'}")
+    def on_log(global_step: int, step_loss: float, tokens_per_sec: float, grad_norm: float) -> None:
+        print(f"global_step: {global_step}, step_loss: {step_loss:.4f}, grad_norm: {grad_norm:.4f}, tokens_per_sec: {tokens_per_sec:,.0f}, peak memory allocated: {torch.cuda.max_memory_allocated() / 2**30 if device.type == 'cuda' else 'available only on CUDA'}")
 
     def on_checkpoint(global_step: int, epoch: int, curr_history: History) -> None:
         save_checkpoint(

@@ -41,7 +41,7 @@ def train(
     start_step: int = 0,
     history: History | None = None,
     on_eval: Callable[[int, float, float], None] | None = None,
-    on_log: Callable[[int, float, float], None] | None = None,
+    on_log: Callable[[int, float, float, float], None] | None = None,
     on_checkpoint: Callable[[int, int, History], None] | None = None,
 ) -> History:
     """
@@ -143,7 +143,8 @@ def train(
         history['tokens_per_sec'].append(tokens_per_sec)
 
         if on_log is not None:
-            on_log(global_step, step_loss, tokens_per_sec)
+            grad_norm = sum(history['grad_norm'][-steps_since_log:]) / steps_since_log
+            on_log(global_step, step_loss, tokens_per_sec, grad_norm)
 
         loss_acc.zero_()
         steps_since_log = 0
