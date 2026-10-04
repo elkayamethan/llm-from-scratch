@@ -107,7 +107,6 @@ def _iter_documents(paths: list[Path]) -> Iterator[str]:
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
-    """Parses the prepare-fineweb-edu command line; None means sys.argv."""
     parser = argparse.ArgumentParser(description="Tokenize fineweb-edu sample-10BT into uint16 train/val files.")
     parser.add_argument("--out-dir", type=Path, default=DATASETS_DIR / "fineweb-edu-10bt", help="directory for train.bin, val.bin and meta.json")
     parser.add_argument("--val-tokens", type=int, default=100_000_000, help="minimum number of tokens routed to val.bin, rounded up to a whole document")
