@@ -21,6 +21,8 @@ def create_pretraining_dataloaders(
         batch_size: int,
         num_workers: int = 0,
         pin_memory: bool = False,
+        rank: int = 0,
+        world_size: int = 1,
 ) -> tuple[DataLoader, DataLoader]:
     """
     Returns (train_dataloader, val_dataloader).
@@ -34,7 +36,7 @@ def create_pretraining_dataloaders(
         drop_last=True,
         num_workers=num_workers,
         pin_memory=pin_memory,
-        sampler=ResumableSampler(len(train_dataset), seed=seed)
+        sampler=ResumableSampler(len(train_dataset), seed=seed, rank=rank, world_size=world_size)
     )
     val_dataloader = DataLoader(
         dataset=val_dataset,

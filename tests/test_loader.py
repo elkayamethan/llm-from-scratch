@@ -38,3 +38,16 @@ def test_train_batches_follow_sampler() -> None:
     for b in range(2):
         x, _ = next(it)
         assert torch.equal(x, torch.stack([train_ds[i][0] for i in order[4 * b: 4 * b + 4]]))
+
+
+def test_train_loader_is_rank_sharded() -> None:
+    train_ds, val_ds = _datasets()
+    loaders = [create_pretraining_dataloaders(train_ds, val_ds, batch_size=4, seed=7, rank=r, world_size=2)[0] for r in range(2)]
+    assert [len(loader) for loader in loaders] == [len(train_ds) // 2 // 4] * 2
+    samplers = [loader.sampler for loader in loaders]
+    assert all(isinstance(s, ResumableSampler) and s.world_size == 2 for s in samplers)
+    for s in samplers:
+        assert isinstance(s, ResumableSampler)
+        s.set_epoch(0)
+    first, second = (set(s) for s in samplers)
+    assert not first & second
