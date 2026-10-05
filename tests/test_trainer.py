@@ -12,6 +12,7 @@ from data import PretrainingDataset
 from data.loader import create_pretraining_dataloaders
 from training import param_groups, train
 from training.loss import batch_loss
+from training.trainer import _as_eval_loader, _eval_indices
 
 
 class _Recording(Dataset):
@@ -136,3 +137,28 @@ def test_grad_accum_matches_large_batch(tiny_model_cfg) -> None:
         (batch_loss(model, xs, ys) / 4).backward()
     for r, p in zip(reference, model.parameters()):
         assert torch.allclose(r, p.grad, atol=1e-6) # type: ignore
+
+
+def test_eval_indices_shard_the_fixed_subset() -> None:
+    shards = [_eval_indices(100, max_batches=3, batch_size=4, rank=r, world_size=2) for r in range(2)]
+    assert list(shards[0]) == [0, 2, 4, 6, 8, 10] and list(shards[1]) == [1, 3, 5, 7, 9, 11]
+
+
+def test_eval_indices_stop_at_the_dataset() -> None:
+    assert list(_eval_indices(5, max_batches=3, batch_size=4, rank=0, world_size=1)) == [0, 1, 2, 3, 4]
+
+
+def test_eval_indices_need_a_window_per_rank() -> None:
+    with pytest.raises(ValueError, match="at least one window per rank"):
+        _eval_indices(3, max_batches=1, batch_size=4, rank=0, world_size=4)
+
+
+def test_single_process_eval_loader_is_the_first_batches() -> None:
+    _, (_, vl) = _loaders(TrainingConfig(
+        n_epochs=1, batch_size=4, max_lr=1e-3, min_lr=1e-4, warmup_steps=0, weight_decay=0.0,
+        eval_freq=1, eval_batches=1, checkpoint_freq=1, log_freq=1,
+    ))
+    eval_loader = _as_eval_loader(vl, max_batches=2)
+    expected = [x for x, _ in vl][:2]
+    got = [x for x, _ in eval_loader]
+    assert len(got) == 2 and all(torch.equal(a, b) for a, b in zip(got, expected))

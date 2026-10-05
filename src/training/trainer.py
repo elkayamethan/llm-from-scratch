@@ -1,27 +1,63 @@
 import time
 import torch
 
+from collections.abc import Sized
 from typing import Callable
 from torch import nn
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 from torch.optim import Optimizer
 from common.types import History
 from data import ResumableSampler
 from common.config.schemas import TrainingConfig
 from common.device import supports_bf16
+from common import distributed
 from training.schedule import lr_at_step
 from training.loss import batch_loss, dataloader_loss
 
 
-def _as_eval_loader(dataloader: DataLoader) -> DataLoader:
-    """Unshuffled and fixed clone over the same dataset, regardless of epoch or resume offset."""
+def _eval_indices(
+    num_windows: int,
+    *,
+    max_batches: int,
+    batch_size: int,
+    rank: int,
+    world_size: int,
+) -> range:
+    """Returns this rank's share of the first max_batches * batch_size windows: every world_size-th one, starting at rank"""
+    
+    limit = min(max_batches * batch_size, num_windows)
+    if limit < world_size:
+        raise ValueError(f"The eval subset must hold at least one window per rank, received: {limit} windows, world_size={world_size}")
+
+    return range(rank, limit, world_size)
+
+
+def _as_eval_loader(
+    dataloader: DataLoader,
+    *,
+    max_batches: int,
+    rank: int = 0,
+    world_size: int = 1,
+) -> DataLoader:
+    """Unshuffled loader over this rank's share of the dataset's first max_batches batches, fixed regardless of epoch or resume offset"""
 
     batch_size = dataloader.batch_size or getattr(dataloader.batch_sampler, "batch_size", None)
     if batch_size is None:
         raise ValueError("Dataloader must have a batch_size")
 
+    dataset = dataloader.dataset
+    if not isinstance(dataset, Sized):
+        raise ValueError(f"dataloader.dataset must define __len__, received: {type(dataset).__name__}")
+    indices = _eval_indices(
+        len(dataset),
+        max_batches=max_batches,
+        batch_size=batch_size,
+        rank=rank,
+        world_size=world_size,
+    )
+
     eval_dataloader = DataLoader(
-        dataloader.dataset, 
+        Subset(dataset, indices), 
         shuffle=False, 
         batch_size=batch_size,
         num_workers=dataloader.num_workers, 
@@ -88,6 +124,7 @@ def train(
         if not (len(history["lr"]) == len(history["grad_norm"]) == start_step):
             raise ValueError(f"'len(history['lr']) == len(history['grad_norm']) == start_step' must hold when start_step > 0, received: start_step={start_step}, lens:{len(history['lr'])},{len(history['grad_norm'])}")
 
+    rank, world_size = distributed.rank_and_world_size()
     device = next(model.parameters()).device
     autocast_enabled = cfg.use_bf16 and supports_bf16(device)
 
@@ -105,19 +142,27 @@ def train(
     else:
         history = {key: list(values) for key, values in history.items()}
 
-    eval_train_dataloader = _as_eval_loader(train_dataloader)
-    eval_val_dataloader = _as_eval_loader(val_dataloader)
+    eval_train_dataloader = _as_eval_loader(
+        train_dataloader,
+        max_batches=cfg.eval_batches,
+        rank=rank,
+        world_size=world_size,
+    )
+    eval_val_dataloader = _as_eval_loader(
+        val_dataloader,
+        max_batches=cfg.eval_batches,
+        rank=rank,
+        world_size=world_size,
+    )
     def record_eval(step: int) -> None:
         train_loss = dataloader_loss(
             model,
             eval_train_dataloader, 
-            max_batches=cfg.eval_batches,
             autocast_dtype=torch.bfloat16 if autocast_enabled else None,
         )
         val_loss = dataloader_loss(
             model,
             eval_val_dataloader, 
-            max_batches=cfg.eval_batches,
             autocast_dtype=torch.bfloat16 if autocast_enabled else None,
         )
 
@@ -203,6 +248,5 @@ def train(
         flush_log()
     if global_step % cfg.eval_freq != 0:
         record_eval(global_step)
-
 
     return history
