@@ -21,6 +21,7 @@ class TrainingConfig(BaseModel):
     checkpoint_freq: int = Field(gt=0)
     log_freq: int = Field(gt=0)
     betas: tuple[float, float] = (0.9, 0.95)
+    world_size: int = Field(gt=0, default=1)
 
     @model_validator(mode="after")
     def check_lr(self) -> "TrainingConfig":

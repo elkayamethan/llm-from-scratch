@@ -3,12 +3,14 @@ from pathlib import Path
 import pytest
 import torch
 import torch.distributed as dist
-from torch.multiprocessing.spawn import spawn
+from torch.multiprocessing.spawn import ProcessRaisedException, spawn
 from torch import nn
 from torch.utils.data import DataLoader
 
-from _ddp_helpers import eval_dataset, eval_model, eval_worker  # pyright: ignore[reportMissingImports]
+from _ddp_helpers import eval_dataset, eval_model, eval_worker, resume_worker, toy_setup, train_worker, unwrapped_worker  # pyright: ignore[reportMissingImports]
 from common.distributed import all_reduce_sum_, cleanup, is_main_process, rank_and_world_size, set_master_address, wrap_model
+from data import create_pretraining_dataloaders
+from training import train
 from training.loss import dataloader_loss
 from training.trainer import _as_eval_loader
 
@@ -45,3 +47,68 @@ def test_sharded_eval_matches_single_process(tmp_path: Path, tiny_model_cfg, mas
     out = torch.load(tmp_path / "out.pt")
     assert out["windows"] == 6
     assert out["loss"] == pytest.approx(single, rel=1e-6)
+
+
+def _dumps(tiny_model_cfg, tiny_train_cfg, **training_overrides) -> tuple[dict, dict]:
+    return tiny_model_cfg.model_dump(), {**tiny_train_cfg.model_dump(), **training_overrides}
+
+
+def test_two_ranks_match_one_rank_with_double_accumulation(tmp_path: Path, tiny_model_cfg, tiny_train_cfg, master_env: None) -> None:
+    model_dump, single_dump = _dumps(tiny_model_cfg, tiny_train_cfg, grad_accum_steps=2)
+    raw, model, optimizer, train_loader, val_loader, cfg = toy_setup(model_dump, single_dump)
+    single = train(model, train_loader, val_loader, optimizer, cfg)
+
+    _, ddp_dump = _dumps(tiny_model_cfg, tiny_train_cfg, grad_accum_steps=1, world_size=2)
+    spawn(train_worker, args=(2, str(tmp_path), model_dump, ddp_dump), nprocs=2)
+    out = torch.load(tmp_path / "rank0.pt")
+    ddp = out["history"]
+
+    assert ddp["lr"] == single["lr"] and ddp["eval_steps"] == single["eval_steps"] and ddp["log_steps"] == single["log_steps"]
+    assert ddp["val_loss"] == pytest.approx(single["val_loss"], rel=1e-5)
+    assert ddp["train_loss"] == pytest.approx(single["train_loss"], rel=1e-5)
+    assert ddp["step_loss"] == pytest.approx(single["step_loss"], rel=1e-5)
+    assert ddp["grad_norm"] == pytest.approx(single["grad_norm"], rel=1e-4)
+    # NOTE: atol covers the key biases: their true gradient is exactly zero (softmax ignores a per-query constant),
+    # so Adam turns rounding noise into ~1e-6 drift that differs between the two runs.
+    for name, p in raw.state_dict().items():
+        assert torch.allclose(out["params"][name], p, rtol=1e-4, atol=5e-6), name
+
+
+def test_ranks_stay_identical_under_accumulation(tmp_path: Path, tiny_model_cfg, tiny_train_cfg, master_env: None) -> None:
+    model_dump, train_dump = _dumps(tiny_model_cfg, tiny_train_cfg, grad_accum_steps=2, world_size=2)
+    spawn(train_worker, args=(2, str(tmp_path), model_dump, train_dump), nprocs=2)
+    rank0, rank1 = (torch.load(tmp_path / f"rank{rank}.pt") for rank in range(2))
+    assert rank1["history"] | {"tokens_per_sec": rank0["history"]["tokens_per_sec"]} == rank0["history"]
+    for name, p in rank0["params"].items():
+        assert torch.equal(rank1["params"][name], p), name
+
+
+def test_two_rank_resume_is_exact(tmp_path: Path, tiny_model_cfg, tiny_train_cfg, master_env: None) -> None:
+    model_dump, train_dump = _dumps(tiny_model_cfg, tiny_train_cfg, grad_accum_steps=1, world_size=2)
+    spawn(resume_worker, args=(2, str(tmp_path / "out.pt"), model_dump, train_dump), nprocs=2)
+    out = torch.load(tmp_path / "out.pt")
+    assert out["resumed_at"] == 20
+    for name, p in out["a"].items():
+        assert torch.equal(out["c"][name], p), name
+    for key in ("eval_steps", "train_loss", "val_loss", "lr", "grad_norm", "log_steps", "step_loss"):
+        assert out["history_c"][key] == out["history_a"][key], key
+
+
+def test_multi_rank_training_requires_ddp(tiny_model_cfg, tiny_train_cfg, master_env: None) -> None:
+    model_dump, train_dump = _dumps(tiny_model_cfg, tiny_train_cfg, grad_accum_steps=1, world_size=2)
+    with pytest.raises(ProcessRaisedException, match="DistributedDataParallel"):
+        spawn(unwrapped_worker, args=(2, model_dump, train_dump), nprocs=2)
+
+
+def test_multi_rank_sampler_needs_a_process_group(tiny_model_cfg, tiny_train_cfg) -> None:
+    raw, _, optimizer, train_loader, val_loader, cfg = toy_setup(tiny_model_cfg.model_dump(), tiny_train_cfg.model_dump())
+    sharded, _ = create_pretraining_dataloaders(train_loader.dataset, val_loader.dataset, batch_size=cfg.batch_size, seed=5, rank=0, world_size=2)
+    with pytest.raises(ValueError, match="process group"):
+        train(raw, sharded, val_loader, optimizer, cfg)
+
+
+def test_configured_world_size_must_match_the_process_group(tiny_model_cfg, tiny_train_cfg) -> None:
+    raw, model, optimizer, train_loader, val_loader, _ = toy_setup(tiny_model_cfg.model_dump(), tiny_train_cfg.model_dump())
+    cfg = tiny_train_cfg.model_copy(update={"world_size": 8})
+    with pytest.raises(ValueError, match=r"training\.world_size must equal the process group's world size, received: training\.world_size=8, process group world_size=1"):
+        train(model, train_loader, val_loader, optimizer, cfg)

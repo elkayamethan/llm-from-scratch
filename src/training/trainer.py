@@ -1,11 +1,13 @@
 import time
 import torch
 
+from contextlib import nullcontext
 from collections.abc import Sized
 from typing import Callable
 from torch import nn
 from torch.utils.data import DataLoader, Subset
 from torch.optim import Optimizer
+from torch.nn.parallel import DistributedDataParallel
 from common.types import History
 from data import ResumableSampler
 from common.config.schemas import TrainingConfig
@@ -13,6 +15,17 @@ from common.device import supports_bf16
 from common import distributed
 from training.schedule import lr_at_step
 from training.loss import batch_loss, dataloader_loss
+
+
+def _check_distributed(model: nn.Module, sampler: ResumableSampler, cfg: TrainingConfig, *, rank: int, world_size: int) -> None:
+    """Raises unless the train sampler and training.world_size agree with the process group's rank and world_size, and a multi-rank run trains a DDP-wrapped model"""
+
+    if (sampler.rank, sampler.world_size) != (rank, world_size):
+        raise ValueError(f"The train sampler must match the process group, received: sampler rank={sampler.rank}, world_size={sampler.world_size}, process group rank={rank}, world_size={world_size}")
+    if cfg.world_size != world_size:
+        raise ValueError(f"training.world_size must equal the process group's world size, received: training.world_size={cfg.world_size}, process group world_size={world_size}")
+    if world_size > 1 and not isinstance(model, DistributedDataParallel):
+        raise ValueError(f"Model must be wrapped in DistributedDataParallel when world_size > 1, received: {type(model).__name__}")
 
 
 def _eval_indices(
@@ -98,6 +111,8 @@ def train(
 
     Note: in cases where the number of batches in train_dataloader is not a multiple of grad_accum_steps the last micro-batch is dropped.
     Note: the 'epoch' passed to on_checkpoint is the epoch the step was taken in, not the epoch to resume into, resume position is derived from optimizer step alone.
+    Note: under DDP every rank must call train() with its own sharded loader, and model must be a DistributedDataParallel wrapper.
+    Note: Every rank gets the same history except for 'tokens_per_sec'.
     """
 
     steps_per_epoch = len(train_dataloader) // cfg.grad_accum_steps
@@ -125,6 +140,7 @@ def train(
             raise ValueError(f"'len(history['lr']) == len(history['grad_norm']) == start_step' must hold when start_step > 0, received: start_step={start_step}, lens:{len(history['lr'])},{len(history['grad_norm'])}")
 
     rank, world_size = distributed.rank_and_world_size()
+    _check_distributed(model, sampler, cfg, rank=rank, world_size=world_size)
     device = next(model.parameters()).device
     autocast_enabled = cfg.use_bf16 and supports_bf16(device)
 
@@ -180,8 +196,9 @@ def train(
     def flush_log() -> None:
         nonlocal steps_since_log, tokens_since_log, last_log_time
         now = time.perf_counter()
-        step_loss = (loss_acc / steps_since_log).item()
-        tokens_per_sec = tokens_since_log / (now - last_log_time)
+        distributed.all_reduce_sum_(loss_acc)
+        step_loss = (loss_acc / (steps_since_log * world_size)).item()
+        tokens_per_sec = tokens_since_log * world_size / (now - last_log_time)
 
         history['log_steps'].append(global_step)
         history['step_loss'].append(step_loss)
@@ -204,7 +221,7 @@ def train(
     for epoch in range(start_epoch, cfg.n_epochs):
         model.train()
         first = step_in_epoch if epoch == start_epoch else 0
-        sampler.set_epoch(epoch, start_index=(first * cfg.grad_accum_steps * batch_size))
+        sampler.set_epoch(epoch, start_index=first * cfg.grad_accum_steps * batch_size * world_size)
         batches = iter(train_dataloader)
         for _ in range(first, steps_per_epoch):
             lr = lr_at_step(
@@ -219,13 +236,15 @@ def train(
                 group["lr"] = lr
 
             optimizer.zero_grad()
-            for _ in range(cfg.grad_accum_steps):
+            for micro_step in range(cfg.grad_accum_steps):
                 x,y = next(batches)
                 x,y = x.to(device, non_blocking=x.is_pinned()), y.to(device, non_blocking=y.is_pinned())
 
-                with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=autocast_enabled):
-                    loss = batch_loss(model, x, y) / cfg.grad_accum_steps
-                loss.backward()
+                defer_sync = world_size > 1 and micro_step < cfg.grad_accum_steps - 1
+                with model.no_sync() if defer_sync else nullcontext(): # pyright: ignore[reportCallIssue]
+                    with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=autocast_enabled):
+                        loss = batch_loss(model, x, y) / cfg.grad_accum_steps
+                    loss.backward()
                 loss_acc += loss.detach()
                 tokens_since_log += y.numel()
 

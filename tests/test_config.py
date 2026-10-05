@@ -60,3 +60,10 @@ def test_run_config_rejects_unknown_key(tiny_model_cfg) -> None:
 
 def test_registry_has_run_config() -> None:
     assert config_class("RunConfig") is RunConfig
+
+
+def test_world_size_defaults_to_one_and_is_positive() -> None:
+    assert TrainingConfig(**_training_kwargs()).world_size == 1
+    assert TrainingConfig(**_training_kwargs(), world_size=8).world_size == 8
+    with pytest.raises(ValidationError):
+        TrainingConfig(**_training_kwargs(), world_size=0)
