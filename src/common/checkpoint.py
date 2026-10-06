@@ -4,7 +4,15 @@ import os
 from torch import nn
 from pathlib import Path
 from torch.optim import Optimizer
+from torch.nn.parallel import DistributedDataParallel
 from common.config.schemas import RunConfig
+
+
+def _require_raw_module(model: nn.Module) -> None:
+    """Raises when model is a torch.compile or DistributedDataParallel wrapper rather than the module itself"""
+    
+    if isinstance(model, DistributedDataParallel) or hasattr(model, "_orig_mod"):
+        raise ValueError(f"Model must be the original module, not a compiled or DistributedDataParallel wrapper, received: {type(model).__name__}")
 
 
 def save_checkpoint(
@@ -24,9 +32,7 @@ def save_checkpoint(
     Note: 'model' expects the original module, rather than a wrapped one (e.g the one created by 'torch.compile(model)')
     """
 
-    if hasattr(model, "_orig_mod"):
-        raise ValueError(f"model must be the original module, not a compiled wrapper, received: {type(model).__name__}")
-
+    _require_raw_module(model)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(path.name + ".tmp")
     try:
@@ -66,8 +72,7 @@ def load_checkpoint(
 
     if not path.is_file():
         raise FileNotFoundError(f"No checkpoint found at path: {path}")
-    if hasattr(model, "_orig_mod"):
-        raise ValueError(f"model must be the original module, not a compiled wrapper, received: {type(model).__name__}")
+    _require_raw_module(model)
 
     checkpoint: dict = torch.load(path, map_location=map_location)
 

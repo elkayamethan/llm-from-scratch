@@ -1,11 +1,13 @@
 from pathlib import Path
 
+import pytest
 import torch
 from torch.optim import AdamW
 
 from architecture.models import GPT
 from common.checkpoint import load_checkpoint, save_checkpoint
 from common.config.schemas import GPTConfig, RunConfig, TrainingConfig, config_class
+from common.distributed import wrap_model
 from training import param_groups
 from training.loss import batch_loss
 
@@ -44,3 +46,13 @@ def test_roundtrip(tmp_path: Path, tiny_model_cfg: GPTConfig, tiny_train_cfg: Tr
     assert state["run_cfg_class"] == "RunConfig"
     assert config_class(state["run_cfg_class"]).model_validate(state["run_cfg"]) == run_cfg
     assert opt2.param_groups[0]["betas"] == (0.9, 0.95)
+
+
+def test_save_rejects_ddp_wrapper(tmp_path: Path, tiny_model_cfg: GPTConfig, tiny_train_cfg: TrainingConfig, single_process_group: None) -> None:
+    model = GPT(tiny_model_cfg)
+    opt = AdamW(param_groups(model, 0.1), lr=1e-3)
+    run_cfg = RunConfig(run_name="t", seed=1, data_dir=tmp_path, checkpoint_dir=tmp_path, model=tiny_model_cfg, training=tiny_train_cfg)
+    path = tmp_path / "step_000001.pt"
+    with pytest.raises(ValueError, match="DistributedDataParallel"):
+        save_checkpoint(path, model=wrap_model(model), optimizer=opt, global_step=1, epoch=0, run_cfg=run_cfg)
+    assert not path.exists()

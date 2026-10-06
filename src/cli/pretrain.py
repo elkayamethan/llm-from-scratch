@@ -3,9 +3,12 @@ import json
 import torch
 
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from pydantic import BaseModel
 from torch.optim import AdamW
+from torch.multiprocessing.spawn import spawn
+from torch import nn
+from common.distributed import is_main_process, setup, cleanup, set_master_address, rank_and_world_size, wrap_model
 from common.config import load_config
 from common.config.schemas import RunConfig, config_class
 from common.device import resolve_device, supports_bf16
@@ -14,6 +17,13 @@ from common.checkpoint import load_checkpoint, save_checkpoint
 from data import PretrainingDataset, create_pretraining_dataloaders
 from architecture.models import GPT
 from training import param_groups, train
+
+
+def _say(message: str) -> None:
+    """Prints message only on the main process (rank 0)"""
+
+    if is_main_process():
+        print(message, flush=True)
 
 
 def _flatten(dump: dict[str, Any], *, prefix: str = "") -> dict[str, Any]:
@@ -95,20 +105,21 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: list[str] | None = None) -> None:
-    """Runs one pretraining run from a RunConfig YAML, resuming from cfg.resume_from when set."""
+def _run(cfg: RunConfig, run_dir: Path, device: torch.device) -> None:
+    """
+    Trains, evaluates and checkpoints one run on this process's device.
 
-    args = _parse_args(argv)
-    cfg = load_config(args.config, RunConfig)
-    run_dir = cfg.checkpoint_dir / cfg.run_name
-    if cfg.resume_from is None:
-        _check_fresh_run_dir(run_dir)
+    Note: only rank 0 prints or writes.
+    """
+
+    rank, world_size = rank_and_world_size()
+    main_process = rank == 0
 
     torch.manual_seed(cfg.seed)
-    device = torch.device(cfg.device) if cfg.device else resolve_device()
     if device.type == "cuda":
         torch.set_float32_matmul_precision("high")
-    print(f"Using device: {device}. BF16: {'Activated' if (cfg.training.use_bf16 and supports_bf16(device)) else 'Deactivated'}")
+    tokens_per_step = cfg.training.batch_size * cfg.training.grad_accum_steps * world_size * cfg.model.context_length
+    _say(f"Using device: {device}, with world size: {world_size}. Tokens per step: {tokens_per_step}. BF16: {'Activated' if (cfg.training.use_bf16 and supports_bf16(device)) else 'Deactivated'}")
 
     meta = _load_meta(cfg.data_dir)
     if cfg.model.vocab_size < meta["vocab_size"]:
@@ -131,8 +142,10 @@ def main(argv: list[str] | None = None) -> None:
         batch_size=cfg.training.batch_size,
         num_workers=cfg.num_workers,
         pin_memory=cfg.pin_memory and device.type == "cuda",
+        rank=rank,
+        world_size=world_size,
     )
-    print(f"Datasets loaded, {len(train_dataset)} training samples, {len(val_dataset)} validation samples")
+    _say(f"Datasets loaded, {len(train_dataset)} training samples, {len(val_dataset)} validation samples")
 
     model = GPT(cfg.model).to(device)
     optimizer = AdamW(
@@ -142,22 +155,26 @@ def main(argv: list[str] | None = None) -> None:
         eps=cfg.training.eps,
         fused=device.type == "cuda",
     )
-    print(f"Model instantiated, parameter count: {sum(p.numel() for p in model.parameters()):,}")
+    _say(f"Model instantiated, parameter count: {sum(p.numel() for p in model.parameters()):,}")
 
     start_step, history = 0, None
     if cfg.resume_from is not None:
         state = load_checkpoint(cfg.resume_from, model=model, optimizer=optimizer)
         _check_resumable(state, cfg)
         start_step, history = state["global_step"], state["history"]
-        print(f"Resuming from: {cfg.resume_from}, start_step={start_step}")
+        _say(f"Resuming from: {cfg.resume_from}, start_step={start_step}")
+    if world_size > 1: 
+        torch.manual_seed(cfg.seed + rank)
 
-    run_model = torch.compile(model) if cfg.training.compile else model
+    run_model = cast(nn.Module, torch.compile(model)) if cfg.training.compile else model
+    if world_size > 1:
+        run_model = wrap_model(run_model)
 
     def on_eval(step: int, train_loss: float, val_loss: float) -> None:
-        print(f"step: {step}, train_loss: {train_loss:.4f}, val_loss: {val_loss:.4f}")
+        _say(f"step: {step}, train_loss: {train_loss:.4f}, val_loss: {val_loss:.4f}")
 
     def on_log(global_step: int, step_loss: float, tokens_per_sec: float, grad_norm: float) -> None:
-        print(f"global_step: {global_step}, step_loss: {step_loss:.4f}, grad_norm: {grad_norm:.4f}, tokens_per_sec: {tokens_per_sec:,.0f}, peak memory allocated: {torch.cuda.max_memory_allocated() / 2**30 if device.type == 'cuda' else 'available only on CUDA'}")
+        _say(f"global_step: {global_step}, step_loss: {step_loss:.4f}, grad_norm: {grad_norm:.4f}, tokens_per_sec: {tokens_per_sec:,.0f}, peak memory allocated: {torch.cuda.max_memory_allocated() / 2**30 if device.type == 'cuda' else 'available only on CUDA'}")
 
     def on_checkpoint(global_step: int, epoch: int, curr_history: History) -> None:
         save_checkpoint(
@@ -172,26 +189,61 @@ def main(argv: list[str] | None = None) -> None:
         _prune_checkpoints(run_dir, cfg.keep_last)
 
     history = train(
-        run_model, # pyright: ignore[reportArgumentType]
+        run_model,
         train_dataloader,
         val_dataloader,
         optimizer,
         cfg.training,
         start_step=start_step,
         history=history,
-        on_eval=on_eval,
-        on_log=on_log,
-        on_checkpoint=on_checkpoint,
+        on_eval=on_eval if main_process else None,
+        on_log=on_log if main_process else None,
+        on_checkpoint=on_checkpoint if main_process else None,
     )
-    save_checkpoint(
-        run_dir / "final.pt",
-        model=model,
-        optimizer=optimizer,
-        global_step=len(history["lr"]),
-        epoch=cfg.training.n_epochs,
-        run_cfg=cfg,
-        history=history
-    )
+    if main_process:
+        save_checkpoint(
+            run_dir / "final.pt",
+            model=model,
+            optimizer=optimizer,
+            global_step=len(history["lr"]),
+            epoch=cfg.training.n_epochs,
+            run_cfg=cfg,
+            history=history
+        )
+
+
+def _worker(rank: int, run_dir: Path, cfg: RunConfig) -> None:
+    """Runs rank 'rank' of a multi-process run inside its own process group"""
+
+    world_size = cfg.training.world_size
+    device = resolve_device(cfg.device, rank=rank, world_size=world_size)
+    setup(rank, world_size, backend="nccl" if device.type == "cuda" else "gloo", device=device)
+    try:
+        _run(cfg, run_dir, device)
+    finally:
+        cleanup()
+
+
+def main(argv: list[str] | None = None) -> None:
+    """
+    Runs one pretraining run from a RunConfig YAML, resuming from cfg.resume_from when set.
+
+    Note: resume is bit-identical only with drop_rate 0.0 on a deterministic backend.
+    """
+
+    args = _parse_args(argv)
+    cfg = load_config(args.config, RunConfig)
+    run_dir = cfg.checkpoint_dir / cfg.run_name
+    if cfg.resume_from is None:
+        _check_fresh_run_dir(run_dir)
+
+    world_size = cfg.training.world_size
+    device = resolve_device(cfg.device, world_size=world_size)
+    if world_size == 1:
+        _run(cfg, run_dir, device)
+    else:
+        set_master_address()
+        spawn(_worker, args=(run_dir, cfg), nprocs=world_size)
 
 
 if __name__ == "__main__":
