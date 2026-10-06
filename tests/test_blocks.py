@@ -4,9 +4,11 @@ import torch
 import torch.nn.functional as F
 
 from torch import Tensor
+from architecture.blocks.attention import GroupedQueryAttention
 from architecture.blocks.feedforward import SwiGLU
 from architecture.blocks.normalization import RMSNorm
 from architecture.blocks.positional import RotaryEmbedding
+from common.types import AttentionImpl
 
 
 def test_rmsnorm_matches_reference() -> None:
@@ -107,3 +109,87 @@ def test_rope_tables_are_not_saved_and_dtype_is_kept() -> None:
 def test_rope_rejects_sequences_longer_than_the_table() -> None:
     with pytest.raises(ValueError, match="max_positions"):
         RotaryEmbedding(8, 16)(torch.randn(1, 1, 17, 8))
+
+
+def _attention(impl: AttentionImpl) -> GroupedQueryAttention:
+    torch.manual_seed(0)
+    attention = GroupedQueryAttention(64, 8, 2, 32, attention_impl=impl)
+    with torch.no_grad():
+        attention.q_norm.weight.uniform_(0.5, 1.5)
+        attention.k_norm.weight.uniform_(0.5, 1.5)
+    return attention
+
+
+def test_attention_shapes_and_no_biases() -> None:
+    attention = _attention("manual")
+    assert attention.W_q.weight.shape == (64, 64) and attention.final_proj.weight.shape == (64, 64)
+    assert attention.W_k.weight.shape == (16, 64) and attention.W_v.weight.shape == (16, 64)
+    assert attention.q_norm.weight.shape == (8,) and attention.k_norm.weight.shape == (8,)
+    assert not any(name.endswith("bias") for name, _ in attention.named_parameters())
+
+
+def test_attention_matches_an_explicit_grouped_reference() -> None:
+    attention = _attention("manual")
+    x = torch.randn(1, 6, 64)
+
+    def rms(t: Tensor, w: Tensor) -> Tensor:
+        return t / (t.pow(2).mean(-1, keepdim=True) + 1e-6).sqrt() * w
+
+    q = (x @ attention.W_q.weight.T).view(1, 6, 8, 8).transpose(1, 2)
+    k = (x @ attention.W_k.weight.T).view(1, 6, 2, 8).transpose(1, 2)
+    v = (x @ attention.W_v.weight.T).view(1, 6, 2, 8).transpose(1, 2)
+    q = _complex_rope(rms(q, attention.q_norm.weight), torch.arange(6))
+    k = _complex_rope(rms(k, attention.k_norm.weight), torch.arange(6))
+    heads = []
+    for h in range(8):
+        kv = h // 4
+        scores = (q[0, h] @ k[0, kv].T / math.sqrt(8)).masked_fill(torch.ones(6, 6, dtype=torch.bool).triu(1), -math.inf)
+        heads.append(torch.softmax(scores, dim=-1) @ v[0, kv])
+    expected = torch.cat(heads, dim=-1) @ attention.final_proj.weight.T
+    assert torch.allclose(attention(x)[0], expected, atol=1e-5)
+
+
+@pytest.mark.parametrize("num_tokens", [32, 13])
+def test_manual_and_sdpa_agree(num_tokens: int) -> None:
+    manual, sdpa = _attention("manual"), _attention("sdpa")
+    sdpa.load_state_dict(manual.state_dict())
+    x = torch.randn(2, num_tokens, 64, requires_grad=True)
+    out_manual, out_sdpa = manual(x), sdpa(x)
+    assert torch.allclose(out_manual, out_sdpa, atol=1e-5)
+    grad_manual, = torch.autograd.grad(out_manual.sum(), x)
+    grad_sdpa, = torch.autograd.grad(out_sdpa.sum(), x)
+    assert torch.allclose(grad_manual, grad_sdpa, atol=1e-5)
+
+
+def test_attention_state_dict_keys_match_across_impls() -> None:
+    assert _attention("manual").state_dict().keys() == _attention("sdpa").state_dict().keys()
+
+
+def test_attention_is_causal() -> None:
+    attention = _attention("manual")
+    x = torch.randn(1, 10, 64)
+    y = x.clone()
+    y[:, 6:] = torch.randn(1, 4, 64)
+    assert torch.allclose(attention(x)[:, :6], attention(y)[:, :6], atol=1e-6)
+
+
+@pytest.mark.parametrize("impl", ["manual", "sdpa"])
+def test_attention_runs_under_bf16_autocast(impl: AttentionImpl) -> None:
+    attention = _attention(impl)
+    x = torch.randn(2, 16, 64)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        out = attention(x)
+    assert out.dtype == torch.bfloat16
+    assert torch.allclose(out.float(), attention(x), atol=3e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_flash_kernel_takes_grouped_queries() -> None:
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    attention = GroupedQueryAttention(1280, 20, 5, 4096, attention_impl="sdpa").cuda()
+    x = torch.randn(2, 4096, 1280, device="cuda", requires_grad=True)
+    with sdpa_kernel(SDPBackend.FLASH_ATTENTION), torch.autocast("cuda", dtype=torch.bfloat16):
+        out = attention(x)
+        out.float().sum().backward()
+    assert x.grad is not None and torch.isfinite(x.grad).all()
