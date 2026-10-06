@@ -2,7 +2,7 @@ from torch import nn, Tensor
 from architecture.blocks.activation import GELU
 from architecture.blocks.attention import MultiHeadAttention
 from architecture.blocks.normalization import LayerNorm
-from common.config.schemas import TransformerConfig
+from common.config.schemas import GPT2TransformerConfig
 
 
 class Transformer(nn.Module):
@@ -10,7 +10,7 @@ class Transformer(nn.Module):
 
     def __init__(
         self,
-        cfg: TransformerConfig,
+        cfg: GPT2TransformerConfig,
     ) -> None:
         super().__init__()
 

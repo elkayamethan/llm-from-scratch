@@ -202,3 +202,12 @@ def test_two_process_run_matches_single_process_and_resumes_exactly(tmp_path: Pa
     assert state_a["history"] == state_b["history"] | {"tokens_per_sec": state_a["history"]["tokens_per_sec"]}
     for (name, pa), (_, pb) in zip(a.named_parameters(), b.named_parameters()):
         assert torch.equal(pa, pb), name
+
+
+def test_checkpoint_from_before_the_architecture_tag_resumes(tmp_path: Path, tiny_model_cfg, tiny_train_cfg) -> None:
+    cfg = RunConfig(run_name="t", seed=1, data_dir=tmp_path, checkpoint_dir=tmp_path,
+                    model=tiny_model_cfg, training=tiny_train_cfg)
+    legacy = _state_of(cfg)
+    del legacy["run_cfg"]["model"]["architecture"]
+    del legacy["run_cfg"]["training"]["world_size"]
+    _check_resumable(legacy, cfg)

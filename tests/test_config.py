@@ -5,7 +5,8 @@ import yaml
 from pydantic import ValidationError
 
 from common.config import load_config
-from common.config.schemas import RunConfig, TrainingConfig, config_class
+from common.config.schemas import CONFIG_REGISTRY, ScratchConfig, GPTConfig, RunConfig, TrainingConfig, config_class
+from common.paths import CONFIGS_DIR
 
 
 def _training_kwargs() -> dict:
@@ -67,3 +68,70 @@ def test_world_size_defaults_to_one_and_is_positive() -> None:
     assert TrainingConfig(**_training_kwargs(), world_size=8).world_size == 8
     with pytest.raises(ValidationError):
         TrainingConfig(**_training_kwargs(), world_size=0)
+
+
+def _scratch_kwargs(**overrides) -> dict:
+    return dict(
+        architecture="scratch", context_length=64, embedding_dim=64, n_heads=4, n_kv_heads=2,
+        n_transformer_layers=2, ffn_dim=96, vocab_size=128, tokenizer_vocab_size=120, attention_impl="manual",
+    ) | overrides
+
+
+def _run_doc(model: dict) -> dict:
+    return {"run_name": "t", "seed": 1, "data_dir": "d", "checkpoint_dir": "c", "model": model, "training": _training_kwargs()}
+
+
+def test_scratch_defaults_and_head_dim() -> None:
+    cfg = ScratchConfig(**_scratch_kwargs())
+    assert cfg.rope_theta == 10000.0 and cfg.norm_eps == 1e-6 and cfg.head_dim == 16
+
+
+@pytest.mark.parametrize("overrides, message", [
+    ({"embedding_dim": 70}, "embedding_dim must be divisible by n_heads"),
+    ({"n_kv_heads": 3}, "n_heads must be divisible by n_kv_heads"),
+    ({"embedding_dim": 36}, "head_dim must be even"),
+    ({"attention_impl": "sdpa", "embedding_dim": 48}, "multiple of 8"),
+    ({"tokenizer_vocab_size": 129}, "tokenizer_vocab_size must be <= vocab_size"),
+])
+def test_scratch_validators(overrides: dict, message: str) -> None:
+    with pytest.raises(ValidationError, match=message):
+        ScratchConfig(**_scratch_kwargs(**overrides))
+
+
+def test_run_config_selects_the_architecture(tiny_model_cfg) -> None:
+    assert isinstance(RunConfig.model_validate(_run_doc(tiny_model_cfg.model_dump())).model, GPTConfig)
+    assert isinstance(RunConfig.model_validate(_run_doc(_scratch_kwargs())).model, ScratchConfig)
+
+
+def test_untagged_model_is_gpt2(tiny_model_cfg) -> None:
+    legacy = tiny_model_cfg.model_dump(mode="json")
+    del legacy["architecture"]
+    cfg = RunConfig.model_validate(_run_doc(legacy))
+    assert cfg.model == tiny_model_cfg and cfg.model.architecture == "gpt2"
+
+
+def test_unknown_architecture_is_rejected() -> None:
+    with pytest.raises(ValidationError, match="does not match any of the expected tags"):
+        RunConfig.model_validate(_run_doc(_scratch_kwargs(architecture="llama")))
+
+
+def test_scratch_requires_its_tag() -> None:
+    untagged = _scratch_kwargs()
+    del untagged["architecture"]
+    with pytest.raises(ValidationError):
+        RunConfig.model_validate(_run_doc(untagged))
+
+
+@pytest.mark.parametrize("name", ["smoke-mps.yaml", "gpt2-small-fineweb-edu-10bt.yaml", "gpt2-large-fineweb-edu-10bt.yaml"])
+def test_existing_configs_still_load_as_gpt2(name: str) -> None:
+    cfg = load_config(CONFIGS_DIR / name, RunConfig)
+    assert isinstance(cfg.model, GPTConfig) and cfg.model.architecture == "gpt2"
+
+
+def test_registry_has_scratch_config() -> None:
+    assert config_class("ScratchConfig") is ScratchConfig
+
+
+def test_registered_configs_are_frozen_and_forbid_extra_keys() -> None:
+    for cls in CONFIG_REGISTRY.values():
+        assert cls.model_config.get("extra") == "forbid" and cls.model_config.get("frozen"), cls.__name__

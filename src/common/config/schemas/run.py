@@ -1,6 +1,6 @@
 from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field
-from common.config.schemas.GPT import GPTConfig
+from common.config.schemas.architecture import ModelConfig
 from common.config.schemas.training import TrainingConfig
 
 
@@ -19,5 +19,5 @@ class RunConfig(BaseModel):
     data_dir: Path
     checkpoint_dir: Path
 
-    model: GPTConfig
+    model: ModelConfig
     training: TrainingConfig
