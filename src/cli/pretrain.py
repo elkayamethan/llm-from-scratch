@@ -10,12 +10,12 @@ from torch.multiprocessing.spawn import spawn
 from torch import nn
 from common.distributed import is_main_process, setup, cleanup, set_master_address, rank_and_world_size, wrap_model
 from common.config import load_config
-from common.config.schemas import RunConfig, config_class
+from common.config.schemas import GPTConfig, RunConfig, ScratchConfig, config_class
 from common.device import resolve_device, supports_bf16
 from common.types import History
 from common.checkpoint import load_checkpoint, save_checkpoint
 from data import PretrainingDataset, create_pretraining_dataloaders
-from architecture.models import GPT
+from architecture.models import build_model
 from training import param_groups, train
 
 
@@ -28,6 +28,7 @@ def _say(message: str) -> None:
 
 def _flatten(dump: dict[str, Any], *, prefix: str = "") -> dict[str, Any]:
     """Returns dump with nested dicts flattened into dotted keys"""
+    
     flat: dict[str, Any] = {}
     for key, value in dump.items():
         if isinstance(value, dict):
@@ -44,6 +45,7 @@ def _diff_models(
     exclude: list[str] | None = None,
 ) -> dict[str, tuple[Any, Any]]:
     """Returns {dotted field: (a value, b value)} where a and b differ, while skipping the top-level fields in 'exclude'"""
+    
     exclude_set = set(exclude or [])
 
     a_data = _flatten(a.model_dump(exclude=exclude_set))
@@ -58,6 +60,7 @@ def _diff_models(
 
 def _check_resumable(state: dict, cfg: RunConfig) -> None:
     """Raises when the checkpoint's run config differs from cfg outside the host-specific fields"""
+    
     if config_class(state["run_cfg_class"]) is not RunConfig:
         raise ValueError(f"state['run_cfg_class'] must be 'RunConfig', received: {state['run_cfg_class']}")
     state_run_cfg = RunConfig.model_validate(state["run_cfg"])
@@ -74,6 +77,7 @@ def _check_resumable(state: dict, cfg: RunConfig) -> None:
 
 def _check_fresh_run_dir(run_dir: Path) -> None:
     """Raises when run_dir already holds checkpoints"""
+    
     existing = sorted(path.name for pattern in ("step_*.pt", "final.pt") for path in run_dir.glob(pattern))
     if existing:
         raise FileExistsError(f"run_dir must hold no checkpoints when resume_from is unset, received: {run_dir} holding {existing}")
@@ -81,6 +85,7 @@ def _check_fresh_run_dir(run_dir: Path) -> None:
 
 def _prune_checkpoints(run_dir: Path, keep_last: int) -> None:
     """Deletes all but the newest keep_last step checkpoints in run_dir"""
+    
     paths = sorted(run_dir.glob("step_*.pt"))
     for path in paths[:-keep_last]:
         path.unlink()
@@ -88,6 +93,7 @@ def _prune_checkpoints(run_dir: Path, keep_last: int) -> None:
 
 def _load_meta(data_dir: Path) -> dict:
     """Returns the dataset's meta.json, after checking that the token dtype is uint16"""
+    
     meta_path = data_dir / "meta.json"
     if not meta_path.is_file():
         raise FileNotFoundError(f"data_dir must contain meta.json, received: {data_dir}")
@@ -99,8 +105,18 @@ def _load_meta(data_dir: Path) -> dict:
     return meta
 
 
+def _check_vocab(model_cfg: GPTConfig | ScratchConfig, meta: dict) -> None:
+    """Raises unless every token id the dataset can contain is a class the model predicts"""
+    
+    if isinstance(model_cfg, ScratchConfig):
+        if model_cfg.tokenizer_vocab_size != meta["vocab_size"]:
+            raise ValueError(f"model.tokenizer_vocab_size must equal the dataset vocab_size, received: model.tokenizer_vocab_size={model_cfg.tokenizer_vocab_size}, meta.vocab_size={meta['vocab_size']}")
+    elif model_cfg.vocab_size < meta["vocab_size"]:
+        raise ValueError(f"Model vocabulary size must be >= the dataset vocabulary size, received: model.vocab_size={model_cfg.vocab_size}, meta.vocab_size={meta['vocab_size']}")
+
+
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Pretrain a GPT model from a run config YAML.")
+    parser = argparse.ArgumentParser(description="Pretrain a model from a run config YAML.")
     parser.add_argument("--config", type=Path, required=True, help="path to a RunConfig YAML")
     return parser.parse_args(argv)
 
@@ -121,9 +137,7 @@ def _run(cfg: RunConfig, run_dir: Path, device: torch.device) -> None:
     tokens_per_step = cfg.training.batch_size * cfg.training.grad_accum_steps * world_size * cfg.model.context_length
     _say(f"Using device: {device}, with world size: {world_size}. Tokens per step: {tokens_per_step}. BF16: {'Activated' if (cfg.training.use_bf16 and supports_bf16(device)) else 'Deactivated'}")
 
-    meta = _load_meta(cfg.data_dir)
-    if cfg.model.vocab_size < meta["vocab_size"]:
-        raise ValueError(f"Model vocabulary size must be >= the dataset vocabulary size, received: model.vocab_size={cfg.model.vocab_size}, meta.vocab_size={meta['vocab_size']}")
+    _check_vocab(cfg.model, _load_meta(cfg.data_dir))
 
     train_dataset = PretrainingDataset.from_memmap(
         cfg.data_dir / "train.bin",
@@ -147,7 +161,7 @@ def _run(cfg: RunConfig, run_dir: Path, device: torch.device) -> None:
     )
     _say(f"Datasets loaded, {len(train_dataset)} training samples, {len(val_dataset)} validation samples")
 
-    model = GPT(cfg.model).to(device)
+    model = build_model(cfg.model).to(device)
     optimizer = AdamW(
         param_groups(model, cfg.training.weight_decay),
         lr=cfg.training.max_lr,
@@ -155,7 +169,7 @@ def _run(cfg: RunConfig, run_dir: Path, device: torch.device) -> None:
         eps=cfg.training.eps,
         fused=device.type == "cuda",
     )
-    _say(f"Model instantiated, parameter count: {sum(p.numel() for p in model.parameters()):,}")
+    _say(f"Model instantiated: {type(model).__name__}, parameter count: {sum(p.numel() for p in model.parameters()):,}")
 
     start_step, history = 0, None
     if cfg.resume_from is not None:
@@ -228,7 +242,7 @@ def main(argv: list[str] | None = None) -> None:
     """
     Runs one pretraining run from a RunConfig YAML, resuming from cfg.resume_from when set.
 
-    Note: resume is bit-identical only with drop_rate 0.0 on a deterministic backend.
+    Note: resume is bit-identical only without dropout (GPT-2 drop_rate 0.0) on a deterministic backend.
     """
 
     args = _parse_args(argv)

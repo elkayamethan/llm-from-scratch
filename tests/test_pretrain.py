@@ -1,15 +1,19 @@
 import shutil
 from pathlib import Path
+from typing import Any
 
 import pytest
 import torch
 import yaml
+from pydantic import TypeAdapter
 
-from architecture.models import GPT
+from architecture.models import GPT, Scratch, build_model
 from cli.prepare_fineweb_edu import write_splits
-from cli.pretrain import _check_fresh_run_dir, _check_resumable, _prune_checkpoints, main
+from cli.pretrain import _check_fresh_run_dir, _check_resumable, _check_vocab, _prune_checkpoints, main
 from common.checkpoint import load_checkpoint
-from common.config.schemas import GPTConfig, RunConfig
+from common.config import load_config
+from common.config.schemas import GPTConfig, ModelConfig, RunConfig, ScratchConfig
+from common.paths import CONFIGS_DIR
 
 
 def _state_of(cfg: RunConfig) -> dict:
@@ -173,8 +177,8 @@ def _write_config(tmp_path: Path, run_name: str, model: dict, *, resume_from: Pa
     return path
 
 
-def _load_final(path: Path, model: dict) -> tuple[GPT, dict]:
-    net = GPT(GPTConfig.model_validate(model))
+def _load_final(path: Path, model: dict) -> tuple[torch.nn.Module, dict]:
+    net = build_model(TypeAdapter(ModelConfig).validate_python(model))
     return net, load_checkpoint(path, model=net)
 
 
@@ -211,3 +215,46 @@ def test_checkpoint_from_before_the_architecture_tag_resumes(tmp_path: Path, tin
     del legacy["run_cfg"]["model"]["architecture"]
     del legacy["run_cfg"]["training"]["world_size"]
     _check_resumable(legacy, cfg)
+
+
+def _scratch_model(**overrides: Any) -> dict[str, Any]:
+    return dict(
+        architecture="scratch", context_length=16, embedding_dim=32, n_heads=4, n_kv_heads=2, n_transformer_layers=2,
+        ffn_dim=64, vocab_size=50304, tokenizer_vocab_size=50257, attention_impl="manual",
+    ) | overrides
+
+
+def test_check_vocab_for_gpt2_allows_padding(tiny_model_cfg) -> None:
+    _check_vocab(tiny_model_cfg.model_copy(update={"vocab_size": 50304}), {"vocab_size": 50257})
+    with pytest.raises(ValueError, match="vocab_size"):
+        _check_vocab(tiny_model_cfg, {"vocab_size": 50257})
+
+
+def test_check_vocab_for_scratch_needs_the_exact_tokenizer_vocabulary() -> None:
+    _check_vocab(ScratchConfig(**_scratch_model()), {"vocab_size": 50257})
+    for tokenizer_vocab_size in (50000, 50300):
+        with pytest.raises(ValueError, match=f"tokenizer_vocab_size must equal the dataset vocab_size, received: model.tokenizer_vocab_size={tokenizer_vocab_size}, meta.vocab_size=50257"):
+            _check_vocab(ScratchConfig(**_scratch_model(tokenizer_vocab_size=tokenizer_vocab_size)), {"vocab_size": 50257})
+
+
+def test_scratch_end_to_end_with_resume(tmp_path: Path) -> None:
+    model = _scratch_model()
+    main(["--config", str(_write_config(tmp_path, "scratch", model, grad_accum_steps=2))])
+    run_dir = tmp_path / "ckpt" / "scratch"
+    uninterrupted = tmp_path / "scratch_uninterrupted.pt"
+    shutil.copy(run_dir / "final.pt", uninterrupted)
+    oldest = sorted(run_dir.glob("step_*.pt"))[0]
+    main(["--config", str(_write_config(tmp_path, "scratch", model, grad_accum_steps=2, resume_from=oldest))])
+
+    a, state_a = _load_final(uninterrupted, model)
+    b, state_b = _load_final(run_dir / "final.pt", model)
+    assert isinstance(a, Scratch) and state_a["history"]["val_loss"][0] == pytest.approx(10.825, abs=0.2)
+    assert state_a["history"]["lr"] == state_b["history"]["lr"]
+    for (name, pa), (_, pb) in zip(a.named_parameters(), b.named_parameters()):
+        assert torch.equal(pa, pb), name
+
+
+def test_scratch_smoke_config_loads() -> None:
+    cfg = load_config(CONFIGS_DIR / "scratch-smoke-mps.yaml", RunConfig)
+    assert isinstance(cfg.model, ScratchConfig) and cfg.model.attention_impl == "sdpa"
+    assert cfg.model.tokenizer_vocab_size == 50257 and cfg.model.vocab_size == 50304
