@@ -1,9 +1,11 @@
 from pathlib import Path
 
 import pytest
+import torch
 import yaml
 from pydantic import ValidationError
 
+from architecture.models import build_model
 from common.config import load_config
 from common.config.schemas import CONFIG_REGISTRY, ScratchConfig, GPTConfig, RunConfig, TrainingConfig, config_class
 from common.paths import CONFIGS_DIR
@@ -135,3 +137,14 @@ def test_registry_has_scratch_config() -> None:
 def test_registered_configs_are_frozen_and_forbid_extra_keys() -> None:
     for cls in CONFIG_REGISTRY.values():
         assert cls.model_config.get("extra") == "forbid" and cls.model_config.get("frozen"), cls.__name__
+
+
+def test_scratch_780m_run_config() -> None:
+    cfg = load_config(CONFIGS_DIR / "scratch-780m-fineweb-edu-50bt.yaml", RunConfig)
+    assert isinstance(cfg.model, ScratchConfig)
+    t = cfg.training
+    assert t.world_size == 8
+    assert t.batch_size * t.grad_accum_steps * t.world_size * cfg.model.context_length == 2**20
+    assert (t.eval_batches * t.batch_size) % t.world_size == 0
+    with torch.device("meta"):
+        assert sum(p.numel() for p in build_model(cfg.model).parameters()) == 778_840_320
