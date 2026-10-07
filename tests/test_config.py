@@ -140,7 +140,7 @@ def test_registered_configs_are_frozen_and_forbid_extra_keys() -> None:
 
 
 def test_scratch_780m_run_config() -> None:
-    cfg = load_config(CONFIGS_DIR / "scratch-780m-fineweb-edu-50bt.yaml", RunConfig)
+    cfg = load_config(CONFIGS_DIR / "scratch-780m-fineweb-edu-30bt.yaml", RunConfig)
     assert isinstance(cfg.model, ScratchConfig)
     t = cfg.training
     assert t.world_size == 8

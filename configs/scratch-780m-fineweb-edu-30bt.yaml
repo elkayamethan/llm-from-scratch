@@ -1,6 +1,6 @@
-run_name: scratch-780m-fineweb-edu-50bt
+run_name: scratch-780m-fineweb-edu-30bt
 seed: 42
-data_dir: datasets/fineweb-edu-100bt-50b
+data_dir: datasets/fineweb-edu-100bt-30b
 checkpoint_dir: checkpoints
 resume_from: null
 device: null
