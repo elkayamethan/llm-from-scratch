@@ -32,19 +32,23 @@ def write_splits(
     val_tokens: int, 
     num_workers: int, 
     source: str, 
-    shards: list[str]
+    shards: list[str],
+    max_train_tokens: int | None = None,
 ) -> dict:
     """
     Tokenizes docs in order and writes document-aligned val and train in uint16 + meta.json.
     Returns: metadata dict
     
-    Note: val boundary rounds up to a whole doc.
+    Note: val boundary rounds up to a whole doc, and so does the stop at max_train_tokens.
+    'shards' is read only after docs is consumed, so a lazy reader can fill it while it yields.
     """
 
     if val_tokens <= 0:
         raise ValueError(f"val_tokens must be > 0, received: {val_tokens}")
     if num_workers <= 0:
         raise ValueError(f"num_workers must be > 0, received: {num_workers}")
+    if max_train_tokens is not None and max_train_tokens <= 0:
+        raise ValueError(f"max_train_tokens must be > 0 or None, received: {max_train_tokens}")
 
     example_tokenizer = GPT2Tokenizer()
     if example_tokenizer.vocab_size > 2**16:
@@ -64,10 +68,12 @@ def write_splits(
                         train_file.write(arr.tobytes())
                         train_count += len(arr)
                         train_docs += 1
+                        if max_train_tokens is not None and train_count >= max_train_tokens:
+                            break
 
     meta = {
         "source": source,
-        "shards": shards,
+        "shards": list(shards),
         "vocab_size": example_tokenizer.vocab_size,
         "eot_id": example_tokenizer.eot_id,
         "dtype": "uint16",
@@ -76,6 +82,7 @@ def write_splits(
         "train_tokens": train_count,
         "train_docs": train_docs,
         "tokenizer": "gpt2",
+        "max_train_tokens": max_train_tokens,
     }
 
     with open(out_dir / "meta.json", "w", encoding="utf-8") as f:
@@ -84,44 +91,53 @@ def write_splits(
     return meta
 
 
-def _download_shards(cache_dir: Path | None, max_shards: int | None) -> list[Path]:
-    all_repo_files = HfApi().list_repo_files("HuggingFaceFW/fineweb-edu", repo_type="dataset")
-    all_valid_files = []
-    for fname in all_repo_files:
-        if fname.startswith("sample/10BT/") and fname.endswith(".parquet"):
-            all_valid_files.append(fname)
+def _shard_order(filenames: list[str]) -> list[str]:
+    """Every group's file 0, then every group's file 1, and so on"""
 
-    all_valid_files.sort()
-    files = all_valid_files[:max_shards]
-    downloaded_paths = []
-    for fname in files:
-        downloaded_paths.append(Path(hf_hub_download("HuggingFaceFW/fineweb-edu", fname, repo_type="dataset", cache_dir=cache_dir)))
+    def key(filename: str) -> tuple[int, int]:
+        group, index = Path(filename).stem.split("_")
+        return int(index), int(group)
 
-    return downloaded_paths
+    return sorted(filenames, key=key)
 
 
-def _iter_documents(paths: list[Path]) -> Iterator[str]:
-    for path in paths:
+def _list_shards(sample: str) -> list[str]:
+    """Returns the repository paths of the sample's parquet shards, in _shard_order"""
+
+    repo_files = HfApi().list_repo_files("HuggingFaceFW/fineweb-edu", repo_type="dataset")
+    return _shard_order([f for f in repo_files if f.startswith(f"sample/{sample}/") and f.endswith(".parquet")])
+
+
+def _iter_documents(repo_paths: list[str], *, cache_dir: Path | None, consumed: list[str]) -> Iterator[str]:
+    """Downloads each shard only when the reader reaches it, appends its name to consumed, and yields its documents"""
+
+    for repo_path in repo_paths:
+        path = hf_hub_download("HuggingFaceFW/fineweb-edu", repo_path, repo_type="dataset", cache_dir=cache_dir)
+        consumed.append(Path(repo_path).name)
         for batch in parquet.ParquetFile(path).iter_batches(columns=["text"], batch_size=1024):
             yield from batch.column("text").to_pylist()
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Tokenize fineweb-edu sample-10BT into uint16 train/val files.")
-    parser.add_argument("--out-dir", type=Path, default=DATASETS_DIR / "fineweb-edu-10bt", help="directory for train.bin, val.bin and meta.json")
+    parser = argparse.ArgumentParser(description="Tokenize a fineweb-edu sample into uint16 train/val files.")
+    parser.add_argument("--sample", choices=["10BT", "100BT"], default="10BT", help="fineweb-edu sample to read")
+    parser.add_argument("--out-dir", type=Path, default=None, help="directory for train.bin, val.bin and meta.json, default is datasets/fineweb-edu-<sample>")
     parser.add_argument("--val-tokens", type=int, default=100_000_000, help="minimum number of tokens routed to val.bin, rounded up to a whole document")
+    parser.add_argument("--max-train-tokens", type=int, default=None, help="stop after the document that brings train.bin to this many tokens")
     parser.add_argument("--max-docs", type=int, default=None, help="stop after this many documents (smoke runs)")
     parser.add_argument("--max-shards", type=int, default=None, help="download and read only the first N parquet shards (smoke runs)")
     parser.add_argument("--num-workers", type=int, default=os.cpu_count(), help="tokenizer worker processes")
-    parser.add_argument("--cache-dir", type=Path, default=None, help="huggingface_hub cache directory; default is the hub's own")
+    parser.add_argument("--cache-dir", type=Path, default=None, help="huggingface_hub cache directory, default is the hub's own")
     args = parser.parse_args(argv)
 
-    for name in ("max_docs", "max_shards"):
+    for name in ("max_docs", "max_shards", "max_train_tokens"):
         value = getattr(args, name)
         if value is not None and value <= 0:
             parser.error(f"--{name.replace('_', '-')} must be > 0, received: {value}")
     if args.num_workers is None or args.num_workers <= 0:
         parser.error(f"--num-workers must be > 0, received: {args.num_workers}")
+    if args.out_dir is None:
+        args.out_dir = DATASETS_DIR / f"fineweb-edu-{args.sample.lower()}"
 
     return args
 
@@ -129,18 +145,19 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> None:
     args = _parse_args(argv)
 
-    paths = _download_shards(args.cache_dir, args.max_shards)
-    docs = _iter_documents(paths)
+    consumed: list[str] = []
+    docs = _iter_documents(_list_shards(args.sample)[:args.max_shards], cache_dir=args.cache_dir, consumed=consumed)
     if args.max_docs is not None:
         docs = islice(docs, args.max_docs)
 
     meta = write_splits(
-        docs, 
+        docs,
         args.out_dir,
         val_tokens=args.val_tokens,
         num_workers=args.num_workers,
-        source="HuggingFaceFW/fineweb-edu sample-10BT",
-        shards=[p.name for p in paths],
+        source=f"HuggingFaceFW/fineweb-edu sample-{args.sample}",
+        shards=consumed,
+        max_train_tokens=args.max_train_tokens,
     )
 
     print(json.dumps(meta, indent=2))
