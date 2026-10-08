@@ -7,7 +7,7 @@ from architecture.models import GPT
 from common.config.schemas import GPTConfig, TrainingConfig
 from common.distributed import cleanup, rank_and_world_size, setup, wrap_model
 from common.types import History
-from data import PretrainingDataset, create_pretraining_dataloaders
+from data import PretrainingDataset, create_dataloaders
 from training import param_groups, train
 from training.loss import dataloader_loss
 from training.trainer import _as_eval_loader
@@ -45,7 +45,7 @@ def toy_setup(model_dump: dict, train_dump: dict, *, rank: int = 0, world_size: 
     g = torch.Generator().manual_seed(0)
     train_ds = PretrainingDataset(torch.randint(0, 64, (2000,), generator=g), context_size=16, stride=16)
     val_ds = PretrainingDataset(torch.randint(0, 64, (500,), generator=g), context_size=16, stride=16)
-    train_loader, val_loader = create_pretraining_dataloaders(
+    train_loader, val_loader = create_dataloaders(
         train_ds, val_ds, batch_size=train_cfg.batch_size, seed=5, rank=rank, world_size=world_size,
     )
     torch.manual_seed(1)

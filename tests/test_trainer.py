@@ -9,7 +9,7 @@ from architecture.models import GPT
 from common.checkpoint import load_checkpoint, save_checkpoint
 from common.config.schemas import GPTConfig, RunConfig, TrainingConfig
 from data import PretrainingDataset
-from data.loader import create_pretraining_dataloaders
+from data.loader import create_dataloaders
 from training import param_groups, train
 from training.loss import batch_loss
 from training.trainer import _as_eval_loader, _eval_indices
@@ -38,7 +38,7 @@ def _loaders(cfg: TrainingConfig) -> tuple:
     g = torch.Generator().manual_seed(0)
     train_ds = _Recording(PretrainingDataset(torch.randint(0, 64, (2000,), generator=g), context_size=16, stride=16))
     val_ds = PretrainingDataset(torch.randint(0, 64, (500,), generator=g), context_size=16, stride=16)
-    return train_ds, create_pretraining_dataloaders(train_ds, val_ds, batch_size=cfg.batch_size, seed=5) # type: ignore
+    return train_ds, create_dataloaders(train_ds, val_ds, batch_size=cfg.batch_size, seed=5) # type: ignore
 
 
 def _model_and_opt(mcfg: GPTConfig, tcfg: TrainingConfig) -> tuple[GPT, AdamW]:

@@ -9,7 +9,7 @@ from torch.utils.data import DataLoader
 
 from _ddp_helpers import eval_dataset, eval_model, eval_worker, resume_worker, toy_setup, train_worker, unwrapped_worker  # pyright: ignore[reportMissingImports]
 from common.distributed import all_reduce_sum_, cleanup, is_main_process, rank_and_world_size, set_master_address, wrap_model
-from data import create_pretraining_dataloaders
+from data import create_dataloaders
 from training import train
 from training.loss import dataloader_loss
 from training.trainer import _as_eval_loader
@@ -102,7 +102,7 @@ def test_multi_rank_training_requires_ddp(tiny_model_cfg, tiny_train_cfg, master
 
 def test_multi_rank_sampler_needs_a_process_group(tiny_model_cfg, tiny_train_cfg) -> None:
     raw, _, optimizer, train_loader, val_loader, cfg = toy_setup(tiny_model_cfg.model_dump(), tiny_train_cfg.model_dump())
-    sharded, _ = create_pretraining_dataloaders(train_loader.dataset, val_loader.dataset, batch_size=cfg.batch_size, seed=5, rank=0, world_size=2)
+    sharded, _ = create_dataloaders(train_loader.dataset, val_loader.dataset, batch_size=cfg.batch_size, seed=5, rank=0, world_size=2)
     with pytest.raises(ValueError, match="process group"):
         train(raw, sharded, val_loader, optimizer, cfg)
 

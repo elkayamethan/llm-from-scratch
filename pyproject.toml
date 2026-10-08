@@ -28,4 +28,4 @@ namespaces = false
 
 [project.scripts]
 prepare-fineweb-edu = "cli.prepare_fineweb_edu:main"
-pretrain = "cli.pretrain:main"
+train = "cli.train:main"

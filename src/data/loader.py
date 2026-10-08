@@ -13,7 +13,7 @@ def split_corpus(token_ids: Tensor, train_fraction: float) -> tuple[Tensor, Tens
     return token_ids[:split_index], token_ids[split_index:]
 
 
-def create_pretraining_dataloaders(
+def create_dataloaders(
         train_dataset: PretrainingDataset,
         val_dataset: PretrainingDataset,
         *,

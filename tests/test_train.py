@@ -9,7 +9,7 @@ from pydantic import TypeAdapter
 
 from architecture.models import GPT, Scratch, build_model
 from cli.prepare_fineweb_edu import write_splits
-from cli.pretrain import _check_fresh_run_dir, _check_resumable, _check_vocab, _prune_checkpoints, main
+from cli.train import _check_fresh_run_dir, _check_resumable, _check_vocab, _prune_checkpoints, main
 from common.checkpoint import load_checkpoint
 from common.config import load_config
 from common.config.schemas import GPTConfig, ModelConfig, RunConfig, ScratchConfig

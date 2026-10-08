@@ -14,7 +14,7 @@ from common.config.schemas import GPTConfig, RunConfig, ScratchConfig, config_cl
 from common.device import resolve_device, supports_bf16
 from common.types import History
 from common.checkpoint import load_checkpoint, save_checkpoint
-from data import PretrainingDataset, create_pretraining_dataloaders
+from data import PretrainingDataset, create_dataloaders
 from architecture.models import build_model
 from training import param_groups, train
 
@@ -116,7 +116,7 @@ def _check_vocab(model_cfg: GPTConfig | ScratchConfig, meta: dict) -> None:
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Pretrain a model from a run config YAML.")
+    parser = argparse.ArgumentParser(description="Train a model from a run config YAML.")
     parser.add_argument("--config", type=Path, required=True, help="path to a RunConfig YAML")
     return parser.parse_args(argv)
 
@@ -149,7 +149,7 @@ def _run(cfg: RunConfig, run_dir: Path, device: torch.device) -> None:
         context_size=cfg.model.context_length,
         stride=cfg.model.context_length,
     )
-    train_dataloader, val_dataloader = create_pretraining_dataloaders(
+    train_dataloader, val_dataloader = create_dataloaders(
         train_dataset,
         val_dataset,
         seed=cfg.seed,
@@ -240,7 +240,7 @@ def _worker(rank: int, run_dir: Path, cfg: RunConfig) -> None:
 
 def main(argv: list[str] | None = None) -> None:
     """
-    Runs one pretraining run from a RunConfig YAML, resuming from cfg.resume_from when set.
+    Runs one training run from a RunConfig YAML, resuming from cfg.resume_from when set.
 
     Note: resume is bit-identical only without dropout (GPT-2 drop_rate 0.0) on a deterministic backend.
     """
