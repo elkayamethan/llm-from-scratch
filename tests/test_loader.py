@@ -1,6 +1,6 @@
 import torch
 
-from data import PretrainingDataset, ResumableSampler
+from data import IGNORE_INDEX, PretrainingDataset, ResumableSampler, SFTDataset
 from data import create_dataloaders
 
 
@@ -51,3 +51,17 @@ def test_train_loader_is_rank_sharded() -> None:
         s.set_epoch(0)
     first, second = (set(s) for s in samplers)
     assert not first & second
+
+
+def test_sft_datasets_go_through_the_same_loaders() -> None:
+    g = torch.Generator().manual_seed(0)
+    tokens = torch.randint(0, 50, (50, 9), generator=g)
+    tokens[:, -1] = 99
+    mask = torch.randint(0, 2, (50, 9), generator=g)
+    mask[:, 0], mask[:, 7], mask[:, 8] = 0, 1, 0
+    train_ds = SFTDataset(tokens[:40].flatten(), mask[:40].flatten(), row_length=9, end_id=99)
+    val_ds = SFTDataset(tokens[40:].flatten(), mask[40:].flatten(), row_length=9, end_id=99)
+    train, val = create_dataloaders(train_ds, val_ds, batch_size=4, seed=7)
+    assert isinstance(train.sampler, ResumableSampler) and len(train) == 10 and len(val) == 3
+    x, y = next(iter(val))
+    assert x.shape == y.shape == (4, 8) and (y == IGNORE_INDEX).any()

@@ -1,7 +1,7 @@
 from torch import Tensor
 from torch.utils.data import DataLoader
 from data.sampler import ResumableSampler
-from data.dataset import PretrainingDataset
+from data.dataset import PretrainingDataset, SFTDataset
 
 
 def split_corpus(token_ids: Tensor, train_fraction: float) -> tuple[Tensor, Tensor]:
@@ -14,8 +14,8 @@ def split_corpus(token_ids: Tensor, train_fraction: float) -> tuple[Tensor, Tens
 
 
 def create_dataloaders(
-        train_dataset: PretrainingDataset,
-        val_dataset: PretrainingDataset,
+        train_dataset: PretrainingDataset | SFTDataset,
+        val_dataset: PretrainingDataset | SFTDataset,
         *,
         seed: int,
         batch_size: int,
