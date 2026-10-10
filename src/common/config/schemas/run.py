@@ -5,7 +5,7 @@ from common.config.schemas.training import TrainingConfig
 
 
 class RunConfig(BaseModel):
-    """Configuration of one pretraining run: model, training, and run-level fields"""
+    """Configuration of one training run: model, training, and run-level fields"""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -15,6 +15,7 @@ class RunConfig(BaseModel):
     keep_last: int = Field(gt=0, default=3)
     pin_memory: bool = False
     resume_from: Path | None = None
+    init_from: Path | None = None
     device: str | None = None
     data_dir: Path
     checkpoint_dir: Path

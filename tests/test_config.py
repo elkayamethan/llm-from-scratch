@@ -150,3 +150,32 @@ def test_scratch_780m_run_config() -> None:
     assert (t.eval_batches * t.batch_size) % t.world_size == 0
     with torch.device("meta"):
         assert sum(p.numel() for p in build_model(cfg.model).parameters()) == 778_840_320
+
+
+def test_run_config_init_from_defaults_to_none(tiny_model_cfg) -> None:
+    doc = {"run_name": "t", "seed": 1, "data_dir": "d", "checkpoint_dir": "c", "model": tiny_model_cfg.model_dump(), "training": _training_kwargs()}
+    assert RunConfig.model_validate(doc).init_from is None
+    assert RunConfig.model_validate(doc | {"init_from": "checkpoints/x/final.pt"}).init_from == Path("checkpoints/x/final.pt")
+
+
+@pytest.mark.parametrize("sft, pretrained", [
+    ("scratch-780m-sft-tulutalk.yaml", "scratch-780m-fineweb-edu-30bt.yaml"),
+    ("scratch-sft-smoke-mps.yaml", "scratch-smoke-mps.yaml"),
+])
+def test_sft_configs_start_from_their_pretraining_run(sft: str, pretrained: str) -> None:
+    from cli.train import _check_initializable
+
+    sft_cfg, pretrained_cfg = load_config(CONFIGS_DIR / sft, RunConfig), load_config(CONFIGS_DIR / pretrained, RunConfig)
+    assert isinstance(sft_cfg.model, ScratchConfig) and sft_cfg.model.document_end_id == 50256
+    assert sft_cfg.model.tokenizer_vocab_size == 50259 and sft_cfg.training.weight_decay == 0.0
+    assert sft_cfg.init_from == pretrained_cfg.checkpoint_dir / pretrained_cfg.run_name / "final.pt"
+    state = {"run_cfg_class": "RunConfig", "run_cfg": pretrained_cfg.model_dump(mode="json")}
+    assert _check_initializable(state, sft_cfg) == pretrained_cfg.model
+
+
+def test_scratch_780m_sft_config() -> None:
+    cfg = load_config(CONFIGS_DIR / "scratch-780m-sft-tulutalk.yaml", RunConfig)
+    t = cfg.training
+    assert t.n_epochs == 3 and t.world_size == 8
+    assert t.batch_size * t.grad_accum_steps * t.world_size * cfg.model.context_length == 2**17
+    assert (t.eval_batches * t.batch_size) % (t.world_size * t.batch_size) == 0 and t.eval_batches * t.batch_size <= 955

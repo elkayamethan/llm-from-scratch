@@ -1,3 +1,4 @@
+import json
 import shutil
 from pathlib import Path
 from typing import Any
@@ -6,14 +7,19 @@ import pytest
 import torch
 import yaml
 from pydantic import TypeAdapter
+from torch.utils.data import DataLoader
 
 from architecture.models import GPT, Scratch, build_model
 from cli.prepare_fineweb_edu import write_splits
-from cli.train import _check_fresh_run_dir, _check_resumable, _check_vocab, _prune_checkpoints, main
+from cli.prepare_tulutalk import prepare
+from cli.train import _check_data, _check_fresh_run_dir, _check_initializable, _check_resumable, _datasets, _prune_checkpoints, main
 from common.checkpoint import load_checkpoint
 from common.config import load_config
 from common.config.schemas import GPTConfig, ModelConfig, RunConfig, ScratchConfig
 from common.paths import CONFIGS_DIR
+from data import SFTDataset
+from training.loss import dataloader_loss
+from training.trainer import _as_eval_loader
 
 
 def _state_of(cfg: RunConfig) -> dict:
@@ -53,7 +59,7 @@ def test_check_resumable_ignores_host_fields(tmp_path: Path, tiny_model_cfg, tin
     cfg = RunConfig(run_name="t", seed=1, data_dir=tmp_path, checkpoint_dir=tmp_path,
                     model=tiny_model_cfg, training=tiny_train_cfg)
     state = _state_of(cfg)
-    state["run_cfg"].update(resume_from=str(tmp_path / "x.pt"), device="cuda", num_workers=8,
+    state["run_cfg"].update(resume_from=str(tmp_path / "x.pt"), init_from=str(tmp_path / "pre.pt"), device="cuda", num_workers=8,
                             pin_memory=True, keep_last=1,
                             data_dir="/other/host/data", checkpoint_dir="/other/host/ckpt")
     _check_resumable(state, cfg)
@@ -224,17 +230,17 @@ def _scratch_model(**overrides: Any) -> dict[str, Any]:
     ) | overrides
 
 
-def test_check_vocab_for_gpt2_allows_padding(tiny_model_cfg) -> None:
-    _check_vocab(tiny_model_cfg.model_copy(update={"vocab_size": 50304}), {"vocab_size": 50257})
+def test_check_data_for_gpt2_allows_padding(tiny_model_cfg) -> None:
+    _check_data(tiny_model_cfg.model_copy(update={"vocab_size": 50304}), {"vocab_size": 50257})
     with pytest.raises(ValueError, match="vocab_size"):
-        _check_vocab(tiny_model_cfg, {"vocab_size": 50257})
+        _check_data(tiny_model_cfg, {"vocab_size": 50257})
 
 
-def test_check_vocab_for_scratch_needs_the_exact_tokenizer_vocabulary() -> None:
-    _check_vocab(ScratchConfig(**_scratch_model()), {"vocab_size": 50257})
+def test_check_data_for_scratch_needs_the_exact_tokenizer_vocabulary() -> None:
+    _check_data(ScratchConfig(**_scratch_model()), {"vocab_size": 50257})
     for tokenizer_vocab_size in (50000, 50300):
         with pytest.raises(ValueError, match=f"tokenizer_vocab_size must equal the dataset vocab_size, received: model.tokenizer_vocab_size={tokenizer_vocab_size}, meta.vocab_size=50257"):
-            _check_vocab(ScratchConfig(**_scratch_model(tokenizer_vocab_size=tokenizer_vocab_size)), {"vocab_size": 50257})
+            _check_data(ScratchConfig(**_scratch_model(tokenizer_vocab_size=tokenizer_vocab_size)), {"vocab_size": 50257})
 
 
 def test_scratch_end_to_end_with_resume(tmp_path: Path) -> None:
@@ -258,3 +264,126 @@ def test_scratch_smoke_config_loads() -> None:
     cfg = load_config(CONFIGS_DIR / "scratch-smoke-mps.yaml", RunConfig)
     assert isinstance(cfg.model, ScratchConfig) and cfg.model.attention_impl == "sdpa"
     assert cfg.model.tokenizer_vocab_size == 50257 and cfg.model.vocab_size == 50304
+
+
+_SFT_META = {"format": "sft", "vocab_size": 50259, "eot_id": 50256, "mask_dtype": "uint8"}
+
+
+def _sft_model(**overrides: Any) -> dict[str, Any]:
+    return _scratch_model(tokenizer_vocab_size=50259, document_end_id=50256) | overrides
+
+
+def test_check_data_accepts_sft_data_for_a_document_masked_scratch_model() -> None:
+    _check_data(ScratchConfig(**_sft_model()), _SFT_META)
+
+
+def test_check_data_rejects_sft_data_for_a_model_that_does_not_mask_documents(tiny_model_cfg) -> None:
+    message = "SFT data needs a Scratch model whose document_end_id is the dataset eot_id, received: document_end_id={}, meta.eot_id=50256"
+    for model, shown in ((ScratchConfig(**_sft_model(document_end_id=None)), None), (ScratchConfig(**_sft_model(document_end_id=0)), 0),
+                         (tiny_model_cfg.model_copy(update={"vocab_size": 50304}), None)):
+        with pytest.raises(ValueError, match=message.format(shown)):
+            _check_data(model, _SFT_META)
+
+
+def test_check_data_rejects_a_mask_dtype_other_than_uint8() -> None:
+    with pytest.raises(ValueError, match="meta.json mask_dtype must be 'uint8', received: uint16"):
+        _check_data(ScratchConfig(**_sft_model()), _SFT_META | {"mask_dtype": "uint16"})
+
+
+def test_check_data_rejects_an_unknown_format() -> None:
+    with pytest.raises(ValueError, match="meta.json format must be 'tokens' or 'sft', received: jsonl"):
+        _check_data(ScratchConfig(**_sft_model()), _SFT_META | {"format": "jsonl"})
+
+
+def _run_cfg(tmp_path: Path, model: dict[str, Any], tiny_train_cfg) -> RunConfig:
+    return RunConfig(run_name="t", seed=1, data_dir=tmp_path, checkpoint_dir=tmp_path,
+                     model=TypeAdapter(ModelConfig).validate_python(model), training=tiny_train_cfg)
+
+
+def test_check_initializable_allows_the_vocabulary_mask_and_attention_impl_to_change(tmp_path: Path, tiny_train_cfg) -> None:
+    pretrained = _run_cfg(tmp_path, _scratch_model(), tiny_train_cfg)
+    stored = _check_initializable(_state_of(pretrained), _run_cfg(tmp_path, _sft_model(attention_impl="sdpa"), tiny_train_cfg))
+    assert isinstance(stored, ScratchConfig) and stored.tokenizer_vocab_size == 50257
+
+
+def test_check_initializable_reports_a_different_network(tmp_path: Path, tiny_train_cfg) -> None:
+    pretrained = _run_cfg(tmp_path, _scratch_model(), tiny_train_cfg)
+    with pytest.raises(ValueError, match=r"init_from's model must match model outside tokenizer_vocab_size, document_end_id and attention_impl, received: n_transformer_layers: checkpoint=2, config=3"):
+        _check_initializable(_state_of(pretrained), _run_cfg(tmp_path, _sft_model(n_transformer_layers=3), tiny_train_cfg))
+
+
+def test_check_initializable_rejects_another_architecture(tmp_path: Path, tiny_model_cfg, tiny_train_cfg) -> None:
+    pretrained = _run_cfg(tmp_path, {**tiny_model_cfg.model_dump(), "vocab_size": 50304}, tiny_train_cfg)
+    with pytest.raises(ValueError, match="architecture: checkpoint='gpt2', config='scratch'"):
+        _check_initializable(_state_of(pretrained), _run_cfg(tmp_path, _sft_model(), tiny_train_cfg))
+
+
+def test_check_initializable_rejects_a_smaller_tokenizer_vocabulary(tmp_path: Path, tiny_train_cfg) -> None:
+    pretrained = _run_cfg(tmp_path, _sft_model(), tiny_train_cfg)
+    with pytest.raises(ValueError, match="model.tokenizer_vocab_size must be >= the checkpoint's, received: checkpoint=50259, config=50257"):
+        _check_initializable(_state_of(pretrained), _run_cfg(tmp_path, _scratch_model(), tiny_train_cfg))
+
+
+def test_check_initializable_rejects_another_config_class(tmp_path: Path, tiny_train_cfg) -> None:
+    state = {"run_cfg_class": "ScratchConfig", "run_cfg": _scratch_model()}
+    with pytest.raises(ValueError, match="must be 'RunConfig', received: ScratchConfig"):
+        _check_initializable(state, _run_cfg(tmp_path, _sft_model(), tiny_train_cfg))
+
+
+def test_sft_rows_hold_one_more_token_than_the_context(tmp_path: Path, tiny_train_cfg) -> None:
+    prepare(_sft_conversations(), tmp_path, val_per_mille=100, num_workers=1, source="unit", revision="r", shards=[])
+    cfg = _run_cfg(tmp_path, _sft_model(), tiny_train_cfg)
+    train, val = _datasets(cfg, json.loads((tmp_path / "meta.json").read_text()))
+    assert isinstance(train, SFTDataset) and isinstance(val, SFTDataset)
+    assert train.row_length == val.row_length == cfg.model.context_length + 1
+    assert train[0][0].shape == val[0][1].shape == (cfg.model.context_length,)
+
+
+def _sft_conversations() -> list[list[dict[str, str]]]:
+    return [[{"role": "user", "content": f"Q{i}"}, {"role": "assistant", "content": f"A{i % 7}"}] for i in range(200)]
+
+
+def _write_sft_config(tmp_path: Path, run_name: str, *, init_from: Path, resume_from: Path | None = None) -> Path:
+    data_dir = tmp_path / "sft-data"
+    if not data_dir.exists():
+        prepare(_sft_conversations(), data_dir, val_per_mille=100, num_workers=2, source="unit", revision="r", shards=[])
+    doc = {
+        "run_name": run_name, "seed": 3, "data_dir": str(data_dir), "checkpoint_dir": str(tmp_path / "ckpt"),
+        "init_from": str(init_from), "resume_from": None if resume_from is None else str(resume_from),
+        "device": "cpu", "keep_last": 2, "model": _sft_model(),
+        "training": {
+            "n_epochs": 1, "batch_size": 4, "grad_accum_steps": 2, "max_lr": 1e-3, "min_lr": 1e-4,
+            "warmup_steps": 2, "weight_decay": 0.0, "use_bf16": False, "compile": False,
+            "eval_freq": 6, "eval_batches": 2, "checkpoint_freq": 6, "log_freq": 2,
+        },
+    }
+    path = tmp_path / f"{run_name}-{'resume' if resume_from else 'run'}.yaml"
+    path.write_text(yaml.safe_dump(doc))
+    return path
+
+
+def test_fine_tuning_starts_from_the_pretrained_weights_and_resumes_exactly(tmp_path: Path) -> None:
+    main(["--config", str(_write_config(tmp_path, "pre", _scratch_model()))])
+    pretrained = tmp_path / "ckpt" / "pre" / "final.pt"
+    main(["--config", str(_write_sft_config(tmp_path, "sft", init_from=pretrained))])
+
+    run_dir = tmp_path / "ckpt" / "sft"
+    uninterrupted = tmp_path / "sft_uninterrupted.pt"
+    shutil.copy(run_dir / "final.pt", uninterrupted)
+    net, state = _load_final(uninterrupted, _sft_model())
+
+    start = build_model(ScratchConfig(**_sft_model()))
+    load_checkpoint(pretrained, model=start)
+    assert isinstance(start, Scratch)
+    start.init_new_token_rows_(50257)
+    val = SFTDataset.from_memmap(tmp_path / "sft-data" / "val.bin", tmp_path / "sft-data" / "val_mask.bin", row_length=17, end_id=50256)
+    expected = dataloader_loss(start, _as_eval_loader(DataLoader(val, batch_size=4), max_batches=2))
+    assert state["history"]["eval_steps"][0] == 0
+    assert state["history"]["val_loss"][0] == pytest.approx(expected, rel=1e-6)
+
+    oldest = sorted(run_dir.glob("step_*.pt"))[0]
+    main(["--config", str(_write_sft_config(tmp_path, "sft", init_from=tmp_path / "moved.pt", resume_from=oldest))])
+    resumed, resumed_state = _load_final(run_dir / "final.pt", _sft_model())
+    assert resumed_state["history"]["lr"] == state["history"]["lr"]
+    for (name, a), (_, b) in zip(net.named_parameters(), resumed.named_parameters()):
+        assert torch.equal(a, b), name

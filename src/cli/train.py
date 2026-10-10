@@ -14,8 +14,8 @@ from common.config.schemas import GPTConfig, RunConfig, ScratchConfig, config_cl
 from common.device import resolve_device, supports_bf16
 from common.types import History
 from common.checkpoint import load_checkpoint, save_checkpoint
-from data import PretrainingDataset, create_dataloaders
-from architecture.models import build_model
+from data import PretrainingDataset, create_dataloaders, SFTDataset
+from architecture.models import build_model, Scratch
 from training import param_groups, train
 
 
@@ -58,21 +58,47 @@ def _diff_models(
     }
 
 
-def _check_resumable(state: dict, cfg: RunConfig) -> None:
-    """Raises when the checkpoint's run config differs from cfg outside the host-specific fields"""
-    
+def _format_diff(diff: dict[str, tuple[Any, Any]]) -> str:
+    """Returns the diff as 'field: checkpoint=..., config=...' entries"""
+
+    return ", ".join(f"{field}: checkpoint={saved!r}, config={current!r}" for field, (saved, current) in diff.items())
+
+
+def _stored_run_config(state: dict) -> RunConfig:
+    """Returns the checkpoint's run config, after checking it was written by a RunConfig"""
+
     if config_class(state["run_cfg_class"]) is not RunConfig:
         raise ValueError(f"state['run_cfg_class'] must be 'RunConfig', received: {state['run_cfg_class']}")
-    state_run_cfg = RunConfig.model_validate(state["run_cfg"])
+    return RunConfig.model_validate(state["run_cfg"])
+
+
+def _check_resumable(state: dict, cfg: RunConfig) -> None:
+    """Raises when the checkpoint's run config differs from cfg outside the host-specific fields"""
 
     diff = _diff_models(
-        state_run_cfg,
+        _stored_run_config(state),
         cfg,
-        exclude=["resume_from", "device", "num_workers", "pin_memory", "keep_last", "data_dir", "checkpoint_dir"],
+        exclude=["resume_from", "init_from", "device", "num_workers", "pin_memory", "keep_last", "data_dir", "checkpoint_dir"],
     )
     if diff:
-        details = ", ".join(f"{field}: checkpoint={saved!r}, config={current!r}" for field, (saved, current) in diff.items())
-        raise ValueError(f"checkpoint and config must agree outside the host-specific fields, received: {details}")
+        raise ValueError(f"checkpoint and config must agree outside the host-specific fields, received: {_format_diff(diff)}")
+
+
+def _check_initializable(state: dict, cfg: RunConfig) -> GPTConfig | ScratchConfig:
+    """
+    Returns the checkpoint's model config, after checking it describes the same network as cfg.model
+
+    Note: tokenizer_vocab_size may grow, document_end_id and attention_impl may change.
+    """
+
+    stored = _stored_run_config(state).model
+    diff = _diff_models(stored, cfg.model, exclude=["tokenizer_vocab_size", "document_end_id", "attention_impl"])
+    if diff:
+        raise ValueError(f"init_from's model must match model outside tokenizer_vocab_size, document_end_id and attention_impl, received: {_format_diff(diff)}")
+    if isinstance(stored, ScratchConfig) and isinstance(cfg.model, ScratchConfig) and cfg.model.tokenizer_vocab_size < stored.tokenizer_vocab_size:
+        raise ValueError(f"model.tokenizer_vocab_size must be >= the checkpoint's, received: checkpoint={stored.tokenizer_vocab_size}, config={cfg.model.tokenizer_vocab_size}")
+
+    return stored
 
 
 def _check_fresh_run_dir(run_dir: Path) -> None:
@@ -105,14 +131,47 @@ def _load_meta(data_dir: Path) -> dict:
     return meta
 
 
-def _check_vocab(model_cfg: GPTConfig | ScratchConfig, meta: dict) -> None:
-    """Raises unless every token id the dataset can contain is a class the model predicts"""
+def _check_data(model_cfg: GPTConfig | ScratchConfig, meta: dict) -> None:
+    """
+    Raises unless every token id the dataset can contain is a class the model predicts.
+
+    Note: SFT data also needs a Scratch model whose document_end_id is the data's eot_id.
+    Note: meta.json without a 'format' is a token stream.
+    """
     
     if isinstance(model_cfg, ScratchConfig):
         if model_cfg.tokenizer_vocab_size != meta["vocab_size"]:
             raise ValueError(f"model.tokenizer_vocab_size must equal the dataset vocab_size, received: model.tokenizer_vocab_size={model_cfg.tokenizer_vocab_size}, meta.vocab_size={meta['vocab_size']}")
     elif model_cfg.vocab_size < meta["vocab_size"]:
         raise ValueError(f"Model vocabulary size must be >= the dataset vocabulary size, received: model.vocab_size={model_cfg.vocab_size}, meta.vocab_size={meta['vocab_size']}")
+
+    data_format = meta.get("format", "tokens")
+    if data_format == "tokens":
+        return
+    if data_format != "sft":
+        raise ValueError(f"meta.json format must be 'tokens' or 'sft', received: {data_format}")
+
+    document_end_id = model_cfg.document_end_id if isinstance(model_cfg, ScratchConfig) else None
+    if document_end_id != meta["eot_id"]:
+        raise ValueError(f"SFT data needs a Scratch model whose document_end_id is the dataset eot_id, received: document_end_id={document_end_id}, meta.eot_id={meta['eot_id']}")
+    if meta.get("mask_dtype") != "uint8":
+        raise ValueError(f"meta.json mask_dtype must be 'uint8', received: {meta.get('mask_dtype')}")
+
+
+def _datasets(cfg: RunConfig, meta: dict) -> tuple[PretrainingDataset | SFTDataset, PretrainingDataset | SFTDataset]:
+    """Returns (train, val) for the dataset's format: stride-context_length windows of a token stream, or SFT conversations packed into rows of context_length + 1"""
+
+    if meta.get("format") == "sft":
+        row_length, end_id = cfg.model.context_length + 1, meta["eot_id"]
+        return (
+            SFTDataset.from_memmap(cfg.data_dir / "train.bin", cfg.data_dir / "train_mask.bin", row_length=row_length, end_id=end_id),
+            SFTDataset.from_memmap(cfg.data_dir / "val.bin", cfg.data_dir / "val_mask.bin", row_length=row_length, end_id=end_id),
+        )
+
+    return (
+        PretrainingDataset.from_memmap(cfg.data_dir / "train.bin", context_size=cfg.model.context_length, stride=cfg.model.context_length),
+        PretrainingDataset.from_memmap(cfg.data_dir / "val.bin", context_size=cfg.model.context_length, stride=cfg.model.context_length),
+    )
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -137,18 +196,10 @@ def _run(cfg: RunConfig, run_dir: Path, device: torch.device) -> None:
     tokens_per_step = cfg.training.batch_size * cfg.training.grad_accum_steps * world_size * cfg.model.context_length
     _say(f"Using device: {device}, with world size: {world_size}. Tokens per step: {tokens_per_step}. BF16: {'Activated' if (cfg.training.use_bf16 and supports_bf16(device)) else 'Deactivated'}")
 
-    _check_vocab(cfg.model, _load_meta(cfg.data_dir))
+    meta = _load_meta(cfg.data_dir)
+    _check_data(cfg.model, meta)
 
-    train_dataset = PretrainingDataset.from_memmap(
-        cfg.data_dir / "train.bin",
-        context_size=cfg.model.context_length,
-        stride=cfg.model.context_length,
-    )
-    val_dataset = PretrainingDataset.from_memmap(
-        cfg.data_dir / "val.bin",
-        context_size=cfg.model.context_length,
-        stride=cfg.model.context_length,
-    )
+    train_dataset, val_dataset = _datasets(cfg, meta)
     train_dataloader, val_dataloader = create_dataloaders(
         train_dataset,
         val_dataset,
@@ -160,6 +211,9 @@ def _run(cfg: RunConfig, run_dir: Path, device: torch.device) -> None:
         world_size=world_size,
     )
     _say(f"Datasets loaded, {len(train_dataset)} training samples, {len(val_dataset)} validation samples")
+    for name, dataset in (("train", train_dataset), ("val", val_dataset)):
+        if isinstance(dataset, SFTDataset):
+            _say(f"{name}: {dataset.conversations} conversations in {len(dataset)} rows, fill {dataset.fill:.2%}, {dataset.truncated} truncated, {dataset.dropped} dropped")
 
     model = build_model(cfg.model).to(device)
     optimizer = AdamW(
@@ -177,6 +231,11 @@ def _run(cfg: RunConfig, run_dir: Path, device: torch.device) -> None:
         _check_resumable(state, cfg)
         start_step, history = state["global_step"], state["history"]
         _say(f"Resuming from: {cfg.resume_from}, start_step={start_step}")
+    elif cfg.init_from is not None:
+        stored = _check_initializable(load_checkpoint(cfg.init_from, model=model), cfg)
+        if isinstance(model, Scratch) and isinstance(stored, ScratchConfig):
+            model.init_new_token_rows_(stored.tokenizer_vocab_size)
+        _say(f"Initialized from: {cfg.init_from}")
     if world_size > 1: 
         torch.manual_seed(cfg.seed + rank)
 
