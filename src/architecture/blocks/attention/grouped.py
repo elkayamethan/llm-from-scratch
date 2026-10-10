@@ -62,7 +62,9 @@ class GroupedQueryAttention(nn.Module):
                 persistent=False,
             )
 
-    def forward(self, x: Tensor) -> Tensor:
+    def forward(self, x: Tensor, attn_mask: Tensor | None = None) -> Tensor:
+        """Attends causally, or within attn_mask ((batch, 1, T, T) bool mask - True where attention is allowed)"""
+        
         batch_size, num_tokens, _ = x.shape
 
         keys: Tensor = self.W_k(x)
@@ -77,23 +79,23 @@ class GroupedQueryAttention(nn.Module):
         k: Tensor = self.positional_embedding(self.k_norm(keys))
 
         if self.attention_impl == "manual":
-            context_vectors = self._manual_attention(q, k, values, num_tokens)
+            context_vectors = self._manual_attention(q, k, values, num_tokens, attn_mask)
         else:
-            context_vectors = self._sdpa_attention(q, k, values)
+            context_vectors = self._sdpa_attention(q, k, values, attn_mask)
         context_vectors = context_vectors.reshape(batch_size, num_tokens, self.embedding_dim)
 
         return self.final_proj(context_vectors)
 
 
-    def _manual_attention(self, queries: Tensor, keys: Tensor, values: Tensor, num_tokens: int) -> Tensor:
+    def _manual_attention(self, queries: Tensor, keys: Tensor, values: Tensor, num_tokens: int, attn_mask: Tensor | None = None) -> Tensor:
         """Manually computes grouped attention"""
-
+        
         keys = keys.repeat_interleave(self.num_heads // self.num_kv_heads, dim=1)
         values = values.repeat_interleave(self.num_heads // self.num_kv_heads, dim=1)
 
         attention_scores = queries @ keys.transpose(2, 3)
         attention_scores_masked = attention_scores.masked_fill(
-            mask=self.mask[:num_tokens, :num_tokens], 
+            mask=self.mask[:num_tokens, :num_tokens] if attn_mask is None else ~attn_mask,
             value=-torch.inf,
         )
         attention_weights = torch.softmax(
@@ -104,17 +106,22 @@ class GroupedQueryAttention(nn.Module):
         
         return context_vectors
 
-    def _sdpa_attention(self, queries: Tensor, keys: Tensor, values: Tensor) -> Tensor:
-        """Fused implementation using 'F.scaled_dot_product_attention', uses flash attention on CUDA with bf16/fp16.
+    def _sdpa_attention(self, queries: Tensor, keys: Tensor, values: Tensor, attn_mask: Tensor | None = None) -> Tensor:
+        """
+        Fused implementation using 'F.scaled_dot_product_attention', uses flash attention on CUDA with bf16/fp16.
         
-        Note: falls back to unfused on MPS/CPU or when head_dim % 8 != 0 or head_dim > 256."""
-
-        context_vectors = F.scaled_dot_product_attention(
-            queries, 
-            keys, 
-            values,
-            is_causal=True,
-            enable_gqa=True,
-        )
+        Note: falls back to unfused on MPS/CPU or when head_dim % 8 != 0 or head_dim > 256.
+        Note: with attn_mask, keys and values are expanded here (otherwise torch can fall back to math kernel).
+        """
+        
+        if attn_mask is None:
+            context_vectors = F.scaled_dot_product_attention(queries, keys, values, is_causal=True, enable_gqa=True)
+        else:
+            context_vectors = F.scaled_dot_product_attention(
+                queries,
+                keys.repeat_interleave(self.num_heads // self.num_kv_heads, dim=1),
+                values.repeat_interleave(self.num_heads // self.num_kv_heads, dim=1),
+                attn_mask=attn_mask,
+            )
 
         return context_vectors.transpose(1,2)

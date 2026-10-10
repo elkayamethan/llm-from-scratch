@@ -23,11 +23,14 @@ class ScratchConfig(ScratchTransformerConfig, ArchitectureConfig):
 
     architecture: Literal["scratch"] = "scratch"
     tokenizer_vocab_size: int = Field(gt=0)
+    document_end_id: int | None = Field(ge=0, default=None)
 
     @model_validator(mode="after")
     def check_vocabs(self) -> "ScratchConfig":
         if self.tokenizer_vocab_size > self.vocab_size:
             raise ValueError(f"tokenizer_vocab_size must be <= vocab_size, received: tokenizer_vocab_size={self.tokenizer_vocab_size}, vocab_size={self.vocab_size}")
+        if self.document_end_id is not None and self.document_end_id >= self.tokenizer_vocab_size:
+            raise ValueError(f"document_end_id must be < tokenizer_vocab_size, received: document_end_id={self.document_end_id}, tokenizer_vocab_size={self.tokenizer_vocab_size}")
 
         return self
 

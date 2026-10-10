@@ -119,3 +119,25 @@ def test_norm_scales_skip_weight_decay() -> None:
 def test_build_model_dispatches_on_the_config(tiny_model_cfg) -> None:
     assert type(build_model(tiny_model_cfg)) is GPT
     assert type(build_model(_cfg())) is Scratch
+
+
+def test_new_token_rows_start_at_the_mean_of_the_old_ones() -> None:
+    torch.manual_seed(0)
+    m = Scratch(_cfg())
+    before = m.token_embedding.weight.detach().clone()
+    m.init_new_token_rows_(128)
+    after = m.token_embedding.weight.detach().clone()
+    assert torch.equal(after[:128], before[:128]) and torch.equal(after[130:], before[130:])
+    assert torch.allclose(after[128], before[:128].mean(dim=0)) and torch.equal(after[128], after[129])
+    assert m.out.weight is m.token_embedding.weight
+    assert m.token_embedding.weight.requires_grad and m.token_embedding.weight.grad_fn is None
+    logits = m(torch.randint(0, 128, (1, 6)))
+    assert torch.equal(logits[..., 128], logits[..., 129])
+    m.init_new_token_rows_(130)
+    assert torch.equal(m.token_embedding.weight, after)
+
+
+@pytest.mark.parametrize("old_vocab_size", [0, 131])
+def test_new_token_rows_need_the_old_vocabulary_inside_the_new_one(old_vocab_size: int) -> None:
+    with pytest.raises(ValueError, match=f"0 < old_vocab_size <= tokenizer_vocab_size must hold, received: old_vocab_size={old_vocab_size}, tokenizer_vocab_size=130"):
+        Scratch(_cfg()).init_new_token_rows_(old_vocab_size)

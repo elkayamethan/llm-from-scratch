@@ -85,7 +85,7 @@ def _run_doc(model: dict) -> dict:
 
 def test_scratch_defaults_and_head_dim() -> None:
     cfg = ScratchConfig(**_scratch_kwargs())
-    assert cfg.rope_theta == 10000.0 and cfg.norm_eps == 1e-6 and cfg.head_dim == 16
+    assert cfg.rope_theta == 10000.0 and cfg.norm_eps == 1e-6 and cfg.head_dim == 16 and cfg.document_end_id is None
 
 
 @pytest.mark.parametrize("overrides, message", [
@@ -94,6 +94,8 @@ def test_scratch_defaults_and_head_dim() -> None:
     ({"embedding_dim": 36}, "head_dim must be even"),
     ({"attention_impl": "sdpa", "embedding_dim": 48}, "multiple of 8"),
     ({"tokenizer_vocab_size": 129}, "tokenizer_vocab_size must be <= vocab_size"),
+    ({"document_end_id": 120}, "document_end_id must be < tokenizer_vocab_size, received: document_end_id=120, tokenizer_vocab_size=120"),
+    ({"document_end_id": -1}, "greater than or equal to 0"),
 ])
 def test_scratch_validators(overrides: dict, message: str) -> None:
     with pytest.raises(ValidationError, match=message):

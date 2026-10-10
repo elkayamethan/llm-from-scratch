@@ -193,3 +193,18 @@ def test_flash_kernel_takes_grouped_queries() -> None:
         out = attention(x)
         out.float().sum().backward()
     assert x.grad is not None and torch.isfinite(x.grad).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_document_masked_attention_runs_on_the_memory_efficient_kernel() -> None:
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+    from architecture.blocks.attention import document_causal_mask
+
+    attention = GroupedQueryAttention(1280, 20, 5, 4096, attention_impl="sdpa").cuda()
+    idx = torch.randint(0, 50000, (2, 4096), device="cuda")
+    idx[:, ::700] = 50256
+    x = torch.randn(2, 4096, 1280, device="cuda", requires_grad=True)
+    with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION), torch.autocast("cuda", dtype=torch.bfloat16):
+        out = attention(x, document_causal_mask(idx, 50256))
+        out.float().sum().backward()
+    assert x.grad is not None and torch.isfinite(x.grad).all()

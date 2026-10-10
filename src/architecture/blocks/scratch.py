@@ -25,10 +25,10 @@ class ScratchTransformer(nn.Module):
         self.attention_norm = RMSNorm(cfg.embedding_dim, eps=cfg.norm_eps)
         self.ff_norm = RMSNorm(cfg.embedding_dim, eps=cfg.norm_eps)
 
-    def forward(self, x: Tensor) -> Tensor:
+    def forward(self, x: Tensor, attn_mask: Tensor | None = None) -> Tensor:
         shortcut = x
         x = self.attention_norm(x)
-        x = self.attention(x)
+        x = self.attention(x, attn_mask)
         x = x + shortcut
 
         shortcut = x
