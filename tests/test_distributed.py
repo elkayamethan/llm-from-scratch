@@ -53,13 +53,14 @@ def _dumps(tiny_model_cfg, tiny_train_cfg, **training_overrides) -> tuple[dict, 
     return tiny_model_cfg.model_dump(), {**tiny_train_cfg.model_dump(), **training_overrides}
 
 
-def test_two_ranks_match_one_rank_with_double_accumulation(tmp_path: Path, tiny_model_cfg, tiny_train_cfg, master_env: None) -> None:
+@pytest.mark.parametrize("masked", [False, True])
+def test_two_ranks_match_one_rank_with_double_accumulation(tmp_path: Path, tiny_model_cfg, tiny_train_cfg, master_env: None, masked: bool) -> None:
     model_dump, single_dump = _dumps(tiny_model_cfg, tiny_train_cfg, grad_accum_steps=2)
-    raw, model, optimizer, train_loader, val_loader, cfg = toy_setup(model_dump, single_dump)
+    raw, model, optimizer, train_loader, val_loader, cfg = toy_setup(model_dump, single_dump, masked=masked)
     single = train(model, train_loader, val_loader, optimizer, cfg)
 
     _, ddp_dump = _dumps(tiny_model_cfg, tiny_train_cfg, grad_accum_steps=1, world_size=2)
-    spawn(train_worker, args=(2, str(tmp_path), model_dump, ddp_dump), nprocs=2)
+    spawn(train_worker, args=(2, str(tmp_path), model_dump, ddp_dump, masked), nprocs=2)
     out = torch.load(tmp_path / "rank0.pt")
     ddp = out["history"]
 
@@ -83,9 +84,10 @@ def test_ranks_stay_identical_under_accumulation(tmp_path: Path, tiny_model_cfg,
         assert torch.equal(rank1["params"][name], p), name
 
 
-def test_two_rank_resume_is_exact(tmp_path: Path, tiny_model_cfg, tiny_train_cfg, master_env: None) -> None:
+@pytest.mark.parametrize("masked", [False, True])
+def test_two_rank_resume_is_exact(tmp_path: Path, tiny_model_cfg, tiny_train_cfg, master_env: None, masked: bool) -> None:
     model_dump, train_dump = _dumps(tiny_model_cfg, tiny_train_cfg, grad_accum_steps=1, world_size=2)
-    spawn(resume_worker, args=(2, str(tmp_path / "out.pt"), model_dump, train_dump), nprocs=2)
+    spawn(resume_worker, args=(2, str(tmp_path / "out.pt"), model_dump, train_dump, masked), nprocs=2)
     out = torch.load(tmp_path / "out.pt")
     assert out["resumed_at"] == 20
     for name, p in out["a"].items():

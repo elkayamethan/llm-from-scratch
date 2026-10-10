@@ -9,7 +9,7 @@ from torch.utils.data import DataLoader, Subset
 from torch.optim import Optimizer
 from torch.nn.parallel import DistributedDataParallel
 from common.types import History
-from data import ResumableSampler
+from data import ResumableSampler, IGNORE_INDEX
 from common.config.schemas import TrainingConfig
 from common.device import supports_bf16
 from common import distributed
@@ -110,6 +110,7 @@ def train(
             tokens_per_sec -> list that contains the wall-clock tokens/sec throughput in each log step (one entry per log step).
 
     Note: in cases where the number of batches in train_dataloader is not a multiple of grad_accum_steps the last micro-batch is dropped.
+    Note: a step's loss is the mean over every supervised target of its micro-batches over all ranks.
     Note: the 'epoch' passed to on_checkpoint is the epoch the step was taken in, not the epoch to resume into, resume position is derived from optimizer step alone.
     Note: under DDP every rank must call train() with its own sharded loader, and model must be a DistributedDataParallel wrapper.
     Note: Every rank gets the same history except for 'tokens_per_sec'.
@@ -236,14 +237,17 @@ def train(
                 group["lr"] = lr
 
             optimizer.zero_grad()
-            for micro_step in range(cfg.grad_accum_steps):
+            micro_batches = []
+            for _ in range(cfg.grad_accum_steps):
                 x,y = next(batches)
-                x,y = x.to(device, non_blocking=x.is_pinned()), y.to(device, non_blocking=y.is_pinned())
-
+                micro_batches.append((x.to(device, non_blocking=x.is_pinned()), y.to(device, non_blocking=y.is_pinned())))
+            target_count = distributed.all_reduce_sum_(torch.stack([(y != IGNORE_INDEX).sum() for _, y in micro_batches]).sum())
+            scale = world_size / target_count.clamp_min(1)
+            for micro_step, (x,y) in enumerate(micro_batches):
                 defer_sync = world_size > 1 and micro_step < cfg.grad_accum_steps - 1
                 with model.no_sync() if defer_sync else nullcontext(): # pyright: ignore[reportCallIssue]
                     with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=autocast_enabled):
-                        loss = batch_loss(model, x, y) / cfg.grad_accum_steps
+                        loss = batch_loss(model, x, y, reduction="sum") * scale
                     loss.backward()
                 loss_acc += loss.detach()
                 tokens_since_log += y.numel()

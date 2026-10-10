@@ -8,11 +8,12 @@ from torch.utils.data import Dataset
 from architecture.models import GPT
 from common.checkpoint import load_checkpoint, save_checkpoint
 from common.config.schemas import GPTConfig, RunConfig, TrainingConfig
-from data import PretrainingDataset
+from data import IGNORE_INDEX, PretrainingDataset, SFTDataset
 from data.loader import create_dataloaders
 from training import param_groups, train
 from training.loss import batch_loss
 from training.trainer import _as_eval_loader, _eval_indices
+from _ddp_helpers import sft_dataset  # pyright: ignore[reportMissingImports]
 
 
 class _Recording(Dataset):
@@ -34,10 +35,14 @@ class _Stop(Exception):
     pass
 
 
-def _loaders(cfg: TrainingConfig) -> tuple:
+def _loaders(cfg: TrainingConfig, *, masked: bool = False) -> tuple:
+    """Pretraining windows, or as many SFT rows of 17 tokens with a random loss mask"""
     g = torch.Generator().manual_seed(0)
-    train_ds = _Recording(PretrainingDataset(torch.randint(0, 64, (2000,), generator=g), context_size=16, stride=16))
-    val_ds = PretrainingDataset(torch.randint(0, 64, (500,), generator=g), context_size=16, stride=16)
+    if masked:
+        train_ds, val_ds = _Recording(sft_dataset(124, g)), sft_dataset(31, g)
+    else:
+        train_ds = _Recording(PretrainingDataset(torch.randint(0, 64, (2000,), generator=g), context_size=16, stride=16))
+        val_ds = PretrainingDataset(torch.randint(0, 64, (500,), generator=g), context_size=16, stride=16)
     return train_ds, create_dataloaders(train_ds, val_ds, batch_size=cfg.batch_size, seed=5) # type: ignore
 
 
@@ -74,13 +79,14 @@ def test_on_log_reports_window_mean_grad_norm(tiny_model_cfg, tiny_train_cfg) ->
         previous = step
 
 
-def test_resume_is_exact(tmp_path: Path, tiny_model_cfg, tiny_train_cfg) -> None:
-    ds_a, (tl_a, vl_a) = _loaders(tiny_train_cfg)
+@pytest.mark.parametrize("masked", [False, True])
+def test_resume_is_exact(tmp_path: Path, tiny_model_cfg, tiny_train_cfg, masked: bool) -> None:
+    ds_a, (tl_a, vl_a) = _loaders(tiny_train_cfg, masked=masked)
     model_a, opt_a = _model_and_opt(tiny_model_cfg, tiny_train_cfg)
     h_a = train(model_a, tl_a, vl_a, opt_a, tiny_train_cfg)
 
     ckpt = tmp_path / "step_000020.pt"
-    ds_b, (tl_b, vl_b) = _loaders(tiny_train_cfg)
+    ds_b, (tl_b, vl_b) = _loaders(tiny_train_cfg, masked=masked)
     model_b, opt_b = _model_and_opt(tiny_model_cfg, tiny_train_cfg)
     run_cfg = RunConfig(run_name="t", seed=5, data_dir=tmp_path, checkpoint_dir=tmp_path,
                         model=tiny_model_cfg, training=tiny_train_cfg)
@@ -162,3 +168,41 @@ def test_single_process_eval_loader_is_the_first_batches() -> None:
     expected = [x for x, _ in vl][:2]
     got = [x for x, _ in eval_loader]
     assert len(got) == 2 and all(torch.equal(a, b) for a, b in zip(got, expected))
+
+
+def test_a_step_is_the_mean_over_every_supervised_target_of_its_micro_batches(tiny_model_cfg) -> None:
+    supervised_per_row = [1, 2, 8, 15]
+    tokens = torch.randint(0, 63, (4, 17), generator=torch.Generator().manual_seed(0))
+    tokens[:, -1] = 63
+    mask = torch.zeros(4, 17, dtype=torch.uint8)
+    for row, count in enumerate(supervised_per_row):
+        mask[row, 16 - count:16] = 1
+    ds = SFTDataset(tokens.flatten(), mask.flatten(), row_length=17, end_id=63)
+    cfg = TrainingConfig(
+        n_epochs=1, batch_size=1, grad_accum_steps=4, max_lr=0.1, min_lr=0.1, warmup_steps=0, weight_decay=0.0,
+        grad_clip_norm=None, use_bf16=False, eval_freq=1, eval_batches=1, checkpoint_freq=1, log_freq=1,
+    )
+    train_loader, val_loader = create_dataloaders(ds, ds, batch_size=1, seed=5)
+    torch.manual_seed(1)
+    model = GPT(tiny_model_cfg)
+    reference = GPT(tiny_model_cfg)
+    reference.load_state_dict(model.state_dict())
+
+    history = train(model, train_loader, val_loader, torch.optim.SGD(model.parameters(), lr=0.1), cfg)
+
+    rows = [ds[i] for i in range(4)]
+    x, y = torch.stack([r[0] for r in rows]), torch.stack([r[1] for r in rows])
+    assert sorted(int((r[1] != IGNORE_INDEX).sum()) for r in rows) == supervised_per_row
+    token_mean = batch_loss(reference, x, y)
+    token_mean.backward()
+    with torch.no_grad():
+        expected = {name: p - 0.1 * p.grad for name, p in reference.named_parameters()} # type: ignore
+    reference.zero_grad()
+    sum(batch_loss(reference, xi[None], yi[None]) for xi, yi in zip(x, y)).backward() # type: ignore
+    with torch.no_grad():
+        mean_of_means = {name: p - 0.1 * p.grad / 4 for name, p in reference.named_parameters()} # type: ignore
+
+    assert history["step_loss"] == [pytest.approx(token_mean.item(), rel=1e-6)]
+    for name, p in model.named_parameters():
+        assert torch.allclose(p, expected[name], atol=1e-6), name
+    assert not all(torch.allclose(p, mean_of_means[name], atol=1e-6) for name, p in model.named_parameters())
