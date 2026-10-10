@@ -1,14 +1,24 @@
 import torch
 
+from typing import Literal
 from torch import Tensor, nn
 from torch.utils.data import DataLoader
 from itertools import islice
 from common.distributed import all_reduce_sum_
+from data import IGNORE_INDEX
 
 
-def batch_loss(model: nn.Module, x: Tensor, y: Tensor) -> Tensor:
+def batch_loss(
+    model: nn.Module,
+    x: Tensor,
+    y: Tensor,
+    *,
+    reduction: Literal["mean", "sum"] = "mean",
+) -> Tensor:
+    """Cross-entropy of model(x) against y over the targets that are not IGNORE_INDEX"""
+
     logits = model(x)
-    return nn.functional.cross_entropy(logits.flatten(0,1), y.flatten())
+    return nn.functional.cross_entropy(logits.flatten(0,1), y.flatten(), reduction=reduction, ignore_index=IGNORE_INDEX)
 
 
 @torch.no_grad()
@@ -20,10 +30,10 @@ def dataloader_loss(
     autocast_dtype: torch.dtype | None = None,
 ) -> float:
     """
-    Evaluates loss across dataloader.
+    Evaluates the mean loss per supervised target across dataloader.
     
     Note: loss is measured under autocast_dtype, if 'None' then defaults to the dtype the model is in.
-    Note: under a process group every rank must call this function and the token-weighted mean over all ranks' batches.
+    Note: under a process group every rank must call this function, the mean is over all ranks' targets.
     """
     
     if max_batches is not None and max_batches <= 0:
@@ -35,19 +45,19 @@ def dataloader_loss(
     model.eval()
     try:
         loss_sum = torch.zeros((), device=device)
-        tokens_sum = 0
+        target_count = torch.zeros((), device=device)
         with torch.autocast(device_type=device.type, dtype=autocast_dtype or torch.float32, enabled=autocast_dtype is not None):
             for x,y in islice(dataloader, max_batches):
                 x = x.to(device, non_blocking=x.is_pinned())
                 y = y.to(device, non_blocking=y.is_pinned())
-                loss_sum += batch_loss(model, x, y) * y.numel()
-                tokens_sum += y.numel()
+                loss_sum += batch_loss(model, x, y, reduction="sum")
+                target_count += (y != IGNORE_INDEX).sum()
 
-        totals = all_reduce_sum_(torch.stack([loss_sum, loss_sum.new_tensor(float(tokens_sum))]))
-        loss_total, tokens_total = totals.tolist()
-        if tokens_total == 0:
-            raise ValueError("dataloader yielded no batches")
-        loss = loss_total / tokens_total
+        totals = all_reduce_sum_(torch.stack([loss_sum, target_count]))
+        loss_total, targets_total = totals.tolist()
+        if targets_total == 0:
+            raise ValueError("dataloader yielded no supervised targets")
+        loss = loss_total / targets_total
 
     finally:
         model.train(is_training)
