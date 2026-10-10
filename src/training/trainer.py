@@ -70,10 +70,10 @@ def _as_eval_loader(
     )
 
     eval_dataloader = DataLoader(
-        Subset(dataset, indices), 
-        shuffle=False, 
+        Subset(dataset, indices),
+        shuffle=False,
         batch_size=batch_size,
-        num_workers=dataloader.num_workers, 
+        num_workers=dataloader.num_workers,
         pin_memory=dataloader.pin_memory,
     )
 
