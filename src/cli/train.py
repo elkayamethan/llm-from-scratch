@@ -10,10 +10,10 @@ from torch.multiprocessing.spawn import spawn
 from torch import nn
 from common.distributed import is_main_process, setup, cleanup, set_master_address, rank_and_world_size, wrap_model
 from common.config import load_config
-from common.config.schemas import GPTConfig, RunConfig, ScratchConfig, config_class
+from common.config.schemas import GPTConfig, RunConfig, ScratchConfig
 from common.device import resolve_device, supports_bf16
 from common.types import History
-from common.checkpoint import load_checkpoint, save_checkpoint
+from common.checkpoint import load_checkpoint, save_checkpoint, stored_run_config
 from data import PretrainingDataset, create_dataloaders, SFTDataset
 from architecture.models import build_model, Scratch
 from training import param_groups, train
@@ -64,19 +64,11 @@ def _format_diff(diff: dict[str, tuple[Any, Any]]) -> str:
     return ", ".join(f"{field}: checkpoint={saved!r}, config={current!r}" for field, (saved, current) in diff.items())
 
 
-def _stored_run_config(state: dict) -> RunConfig:
-    """Returns the checkpoint's run config, after checking it was written by a RunConfig"""
-
-    if config_class(state["run_cfg_class"]) is not RunConfig:
-        raise ValueError(f"state['run_cfg_class'] must be 'RunConfig', received: {state['run_cfg_class']}")
-    return RunConfig.model_validate(state["run_cfg"])
-
-
 def _check_resumable(state: dict, cfg: RunConfig) -> None:
     """Raises when the checkpoint's run config differs from cfg outside the host-specific fields"""
 
     diff = _diff_models(
-        _stored_run_config(state),
+        stored_run_config(state),
         cfg,
         exclude=["resume_from", "init_from", "device", "num_workers", "pin_memory", "keep_last", "data_dir", "checkpoint_dir"],
     )
@@ -91,7 +83,7 @@ def _check_initializable(state: dict, cfg: RunConfig) -> GPTConfig | ScratchConf
     Note: tokenizer_vocab_size may grow, document_end_id and attention_impl may change.
     """
 
-    stored = _stored_run_config(state).model
+    stored = stored_run_config(state).model
     diff = _diff_models(stored, cfg.model, exclude=["tokenizer_vocab_size", "document_end_id", "attention_impl"])
     if diff:
         raise ValueError(f"init_from's model must match model outside tokenizer_vocab_size, document_end_id and attention_impl, received: {_format_diff(diff)}")

@@ -5,7 +5,7 @@ from torch import nn
 from pathlib import Path
 from torch.optim import Optimizer
 from torch.nn.parallel import DistributedDataParallel
-from common.config.schemas import RunConfig
+from common.config.schemas import RunConfig, config_class
 
 
 def _require_raw_module(model: nn.Module) -> None:
@@ -13,6 +13,14 @@ def _require_raw_module(model: nn.Module) -> None:
     
     if isinstance(model, DistributedDataParallel) or hasattr(model, "_orig_mod"):
         raise ValueError(f"Model must be the original module, not a compiled or DistributedDataParallel wrapper, received: {type(model).__name__}")
+
+
+def stored_run_config(state: dict) -> RunConfig:
+    """Returns the checkpoint's run config, after checking it was written by a RunConfig"""
+
+    if config_class(state["run_cfg_class"]) is not RunConfig:
+        raise ValueError(f"state['run_cfg_class'] must be 'RunConfig', received: {state['run_cfg_class']}")
+    return RunConfig.model_validate(state["run_cfg"])
 
 
 def save_checkpoint(

@@ -5,7 +5,7 @@ import torch
 from torch.optim import AdamW
 
 from architecture.models import GPT
-from common.checkpoint import load_checkpoint, save_checkpoint
+from common.checkpoint import load_checkpoint, save_checkpoint, stored_run_config
 from common.config.schemas import GPTConfig, RunConfig, TrainingConfig, config_class
 from common.distributed import wrap_model
 from training import param_groups
@@ -56,3 +56,10 @@ def test_save_rejects_ddp_wrapper(tmp_path: Path, tiny_model_cfg: GPTConfig, tin
     with pytest.raises(ValueError, match="DistributedDataParallel"):
         save_checkpoint(path, model=wrap_model(model), optimizer=opt, global_step=1, epoch=0, run_cfg=run_cfg)
     assert not path.exists()
+
+
+def test_stored_run_config_validates_the_saved_dump(tmp_path: Path, tiny_model_cfg: GPTConfig, tiny_train_cfg: TrainingConfig) -> None:
+    run_cfg = RunConfig(run_name="t", seed=1, data_dir=tmp_path, checkpoint_dir=tmp_path, model=tiny_model_cfg, training=tiny_train_cfg)
+    assert stored_run_config({"run_cfg_class": "RunConfig", "run_cfg": run_cfg.model_dump(mode="json")}) == run_cfg
+    with pytest.raises(ValueError, match="must be 'RunConfig', received: GPTConfig"):
+        stored_run_config({"run_cfg_class": "GPTConfig", "run_cfg": tiny_model_cfg.model_dump(mode="json")})
