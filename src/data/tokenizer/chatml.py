@@ -1,10 +1,13 @@
-from collections.abc import Sequence
-
+import re
 import tiktoken
+
+from collections.abc import Sequence, Mapping
+
 
 IM_START = "<|im_start|>"
 IM_END = "<|im_end|>"
 ROLES = ("system", "user", "assistant")
+_SPECIAL = re.compile(f"({re.escape(IM_START)}|{re.escape(IM_END)})")
 
 
 class ChatMLTokenizer:
@@ -60,3 +63,45 @@ class ChatMLTokenizer:
         body = self.encode(content) + [self.im_end_id]
 
         return header + body + self._newline, [False] * len(header) + [role == "assistant"] * len(body) + [False] * len(self._newline)
+
+    def render(self, messages: Sequence[Mapping[str, str]], *, add_generation_prompt: bool = True) -> str:
+        r"""
+        Returns messages as ChatML text (for each message: '<|im_start|>{role}\n{content}<|im_end|>\n') then '<|im_start|>assistant\n' when add_generation_prompt is True.
+
+        Note: content must not contain <|im_start|> or <|im_end|>.
+        """
+
+        parts: list[str] = []
+        for message in messages:
+            if IM_START in message["content"] or IM_END in message["content"]:
+                raise ValueError(f"content must not contain {IM_START} or {IM_END}, received: {message['content']!r}")
+            if message["role"] not in ROLES:
+                raise ValueError(f"role must be one of {ROLES}, received: {message['role']}")
+            parts.append(f"{IM_START}{message['role']}\n{message['content']}{IM_END}\n")
+
+        if add_generation_prompt:
+            parts.append(f"{IM_START}assistant\n")
+
+        return "".join(parts)
+
+    def encode_chat(self, text: str) -> list[int]:
+        """
+        Returns the ids of ChatML text, where <|im_start|> and <|im_end|> become their ids, and each role header is encoded apart from its content.
+
+        Note: text without either special token encodes exactly as 'encode'.
+        """
+
+        ids: list[int] = []
+        after_start = False
+        for part in _SPECIAL.split(text):
+            if part == IM_START:
+                ids.append(self.im_start_id)
+            elif part == IM_END:
+                ids.append(self.im_end_id)
+            elif after_start:
+                header, newline, content = part.partition("\n")
+                ids += self.encode(header + newline) + self.encode(content)
+            else:
+                ids += self.encode(part)
+            after_start = part == IM_START
+        return ids

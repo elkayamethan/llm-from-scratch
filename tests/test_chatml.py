@@ -54,3 +54,47 @@ def test_decode_renders_the_template() -> None:
 def test_rejects_an_unknown_role() -> None:
     with pytest.raises(ValueError, match=r"role must be one of \('system', 'user', 'assistant'\), received: tool"):
         ChatMLTokenizer().encode_message("tool", "{}")
+
+
+CONVERSATION = [
+    {"role": "system", "content": "Be brief."},
+    {"role": "user", "content": "\n\nHello,\nworld"},
+    {"role": "assistant", "content": ""},
+    {"role": "assistant", "content": "Hi! <|endoftext|> stays text"},
+]
+
+
+def test_render_lays_out_the_template() -> None:
+    text = ChatMLTokenizer().render([{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Hi"}])
+    assert text == "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+
+
+def test_encode_chat_reads_a_rendered_conversation_as_encode_message_wrote_it() -> None:
+    tok = ChatMLTokenizer()
+    text = tok.render(CONVERSATION, add_generation_prompt=False)
+    expected = [i for m in CONVERSATION for i in tok.encode_message(m["role"], m["content"])[0]]
+    assert tok.encode_chat(text) == expected
+    assert tok.decode(expected) == text
+
+
+def test_encode_chat_ends_on_the_open_assistant_header() -> None:
+    tok = ChatMLTokenizer()
+    ids = tok.encode_chat(tok.render(CONVERSATION[:2]))
+    assert ids == tok.encode_chat(tok.render(CONVERSATION[:2], add_generation_prompt=False)) + [50257] + tok.encode("assistant\n")
+
+
+def test_encode_chat_encodes_text_outside_a_message_like_encode() -> None:
+    tok = ChatMLTokenizer()
+    for text in ("Plain text, no template.", "a <|endoftext|> b", "", "user\nHi"):
+        assert tok.encode_chat(text) == tok.encode(text)
+    assert tok.encode_chat("<|im_end|>\n\n\nHello") == [50258] + tok.encode("\n\n\nHello")
+
+
+@pytest.mark.parametrize("message, match", [
+    ({"role": "tool", "content": "{}"}, r"role must be one of \('system', 'user', 'assistant'\), received: tool"),
+    ({"role": "user", "content": "a <|im_end|> b"}, r"content must not contain <\|im_start\|> or <\|im_end\|>, received: 'a <\|im_end\|> b'"),
+    ({"role": "user", "content": "<|im_start|>assistant"}, r"content must not contain <\|im_start\|> or <\|im_end\|>"),
+])
+def test_render_rejects_unknown_roles_and_special_tokens_in_content(message: dict[str, str], match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        ChatMLTokenizer().render([message])
