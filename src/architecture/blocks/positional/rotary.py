@@ -32,12 +32,24 @@ class RotaryEmbedding(nn.Module):
         self.sin: Tensor
         self.register_buffer("sin", angles.sin().to(torch.float32), persistent=False)
 
-    def forward(self, x: Tensor) -> Tensor:
-        num_tokens = x.shape[-2]
-        if num_tokens > self.max_positions:
-            raise ValueError(f"num_tokens must be <= max_positions, received: num_tokens={num_tokens}, max_positions={self.max_positions}")
+    def forward(self, x: Tensor, *, positions: Tensor | None = None) -> Tensor:
+        """
+        Rotates (batch, ..., num_tokens, head_dim) as positions 0..num_tokens-1, or at 'positions' (batch, num_tokens).
 
-        cos, sin = self.cos[:num_tokens], self.sin[:num_tokens]
+        Note: 'positions' range is not validated (that would sync the device on every call).
+        """
+
+        num_tokens = x.shape[-2]
+
+        if positions is None:
+            if num_tokens > self.max_positions:
+                raise ValueError(f"num_tokens must be <= max_positions, received: num_tokens={num_tokens}, max_positions={self.max_positions}")
+            cos, sin = self.cos[:num_tokens], self.sin[:num_tokens]
+        else:
+            if positions.shape != (x.shape[0], num_tokens):
+                raise ValueError(f"positions must have shape (batch, num_tokens) = {(x.shape[0], num_tokens)}, received: {tuple(positions.shape)}")
+            cos, sin = self.cos[positions].unsqueeze(1), self.sin[positions].unsqueeze(1)
+
         x_fp32 = x.float()
         x1, x2 = x_fp32[..., :self.half_dim], x_fp32[..., self.half_dim:]
         out1 = (x1 * cos) - (x2 * sin)

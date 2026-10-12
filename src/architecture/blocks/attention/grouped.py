@@ -6,6 +6,7 @@ from common.types import AttentionImpl
 from typing import get_args
 from architecture.blocks.positional import RotaryEmbedding
 from architecture.blocks.normalization import RMSNorm
+from architecture.blocks.attention.cache import KVCache
 
 
 class GroupedQueryAttention(nn.Module):
@@ -62,8 +63,16 @@ class GroupedQueryAttention(nn.Module):
                 persistent=False,
             )
 
-    def forward(self, x: Tensor, attn_mask: Tensor | None = None) -> Tensor:
-        """Attends causally, or within attn_mask ((batch, 1, T, T) bool mask - True where attention is allowed)"""
+    def forward(self, x: Tensor, attn_mask: Tensor | None = None, *, cache: KVCache | None = None, layer: int = 0) -> Tensor:
+        """
+        Attends causally, or within attn_mask ((batch, 1, T, keys) bool mask - True where attention is allowed)
+
+        Note: with a cache, keys and values go into its slots first, and the queries attend over the slots it returns, within attn_mask.
+        Note: decoding from a cache needs attn_mask (is_causal assumes the queries start at position 0, so a single new query would see only the first key).
+        """
+
+        if cache is not None and cache.length > 0 and attn_mask is None:
+            raise ValueError("decoding from a cache needs attn_mask, received: attn_mask=None")
         
         batch_size, num_tokens, _ = x.shape
 
@@ -75,8 +84,11 @@ class GroupedQueryAttention(nn.Module):
         queries = queries.view(batch_size, num_tokens, self.num_heads, self.head_dim).transpose(1,2)
         values = values.view(batch_size, num_tokens, self.num_kv_heads, self.head_dim).transpose(1,2)
         
-        q: Tensor = self.positional_embedding(self.q_norm(queries))
-        k: Tensor = self.positional_embedding(self.k_norm(keys))
+        positions = None if cache is None or cache.positions is None else cache.positions[:, None] + torch.arange(num_tokens, device=x.device)
+        q: Tensor = self.positional_embedding(self.q_norm(queries), positions=positions)
+        k: Tensor = self.positional_embedding(self.k_norm(keys), positions=positions)
+        if cache is not None:
+            k, values = cache.update(layer, k, values)
 
         if self.attention_impl == "manual":
             context_vectors = self._manual_attention(q, k, values, num_tokens, attn_mask)

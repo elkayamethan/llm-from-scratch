@@ -111,6 +111,20 @@ def test_rope_rejects_sequences_longer_than_the_table() -> None:
         RotaryEmbedding(8, 16)(torch.randn(1, 1, 17, 8))
 
 
+def test_rope_at_explicit_positions_matches_the_full_table() -> None:
+    rope = RotaryEmbedding(8, 32)
+    x = torch.randn(2, 3, 10, 8)
+    positions = torch.tensor([[6, 7, 8, 9], [0, 3, 5, 9]])
+    picked = torch.stack([x[row, :, positions[row]] for row in range(2)])
+    expected = torch.stack([rope(x)[row, :, positions[row]] for row in range(2)])
+    assert torch.equal(rope(picked, positions=positions), expected)
+
+
+def test_rope_needs_one_position_per_row_and_token() -> None:
+    with pytest.raises(ValueError, match=r"positions must have shape \(batch, num_tokens\) = \(2, 4\), received: \(2, 3\)"):
+        RotaryEmbedding(8, 32)(torch.randn(2, 1, 4, 8), positions=torch.zeros(2, 3, dtype=torch.long))
+
+
 def _attention(impl: AttentionImpl) -> GroupedQueryAttention:
     torch.manual_seed(0)
     attention = GroupedQueryAttention(64, 8, 2, 32, attention_impl=impl)

@@ -1,6 +1,6 @@
 from torch import nn, Tensor
 from architecture.blocks.feedforward import SwiGLU
-from architecture.blocks.attention import GroupedQueryAttention
+from architecture.blocks.attention import GroupedQueryAttention, KVCache
 from architecture.blocks.normalization import RMSNorm
 from common.config.schemas import ScratchTransformerConfig
 
@@ -25,10 +25,10 @@ class ScratchTransformer(nn.Module):
         self.attention_norm = RMSNorm(cfg.embedding_dim, eps=cfg.norm_eps)
         self.ff_norm = RMSNorm(cfg.embedding_dim, eps=cfg.norm_eps)
 
-    def forward(self, x: Tensor, attn_mask: Tensor | None = None) -> Tensor:
+    def forward(self, x: Tensor, attn_mask: Tensor | None = None, *, cache: KVCache | None = None, layer: int = 0) -> Tensor:
         shortcut = x
         x = self.attention_norm(x)
-        x = self.attention(x, attn_mask)
+        x = self.attention(x, attn_mask, cache=cache, layer=layer)
         x = x + shortcut
 
         shortcut = x

@@ -1,10 +1,11 @@
 import math
 import torch
 
+from collections.abc import Sequence
 from torch import nn, Tensor
 from common.config.schemas import ScratchConfig
 from architecture.blocks import ScratchTransformer
-from architecture.blocks.attention import document_causal_mask
+from architecture.blocks.attention import document_causal_mask, KVCache
 from architecture.blocks.normalization import RMSNorm
 
 class Scratch(nn.Module):
@@ -19,6 +20,7 @@ class Scratch(nn.Module):
         super().__init__()
 
         self.tokenizer_vocab_size = cfg.tokenizer_vocab_size
+        self.context_length = cfg.context_length
         self.document_end_id = cfg.document_end_id
         self.token_embedding = nn.Embedding(cfg.vocab_size, cfg.embedding_dim)
         self.transformer_blocks = nn.ModuleList([ScratchTransformer(cfg) for _ in range(cfg.n_transformer_layers)])
@@ -31,16 +33,37 @@ class Scratch(nn.Module):
         self.apply(self._init_weights)
         self._init_transformer_blocks()
 
-    def forward(self, idx: Tensor) -> Tensor:
-        attn_mask = None if self.document_end_id is None else document_causal_mask(idx, self.document_end_id)
-        x = self.token_embedding(idx)
+    def forward(self, idx: Tensor, *, cache: KVCache | None = None) -> Tensor:
+        """
+        Returns the logits of every position of idx
 
-        for block in self.transformer_blocks:
-            x = block(x, attn_mask)
+        Note: with a cache, idx is the batch of prompts first, then one new token per row.
+        """
+
+        if cache is not None and cache.length > 0:
+            attn_mask = cache.decoding_mask()
+        elif self.document_end_id is not None:
+            attn_mask = document_causal_mask(idx, self.document_end_id)
+        else:
+            attn_mask = None
+
+        x = self.token_embedding(idx)
+        for layer, block in enumerate(self.transformer_blocks):
+            x = block(x, attn_mask, cache=cache, layer=layer)
+        if cache is not None:
+            cache.advance(idx.shape[1])
         x = self.final_norm(x)
         logits = self.out(x)
 
         return logits[..., :self.tokenizer_vocab_size]
+
+    def new_kv_cache(self, lengths: Sequence[int], max_positions: int) -> KVCache:
+        """Returns an empty cache for prompts of these lengths, with room for max_positions slots per row"""
+
+        if max_positions > self.context_length:
+            raise ValueError(f"max_positions must be <= context_length, received: max_positions={max_positions}, context_length={self.context_length}")
+
+        return KVCache(len(self.transformer_blocks), lengths, max_positions)
 
     def _init_weights(self, module: nn.Module) -> None:
         """N(0, 0.02) for every linear and embedding weight (RMSNorm scales keep their ones)"""
