@@ -49,7 +49,7 @@ def test_parameter_count_formula() -> None:
 
 def test_reference_shape_has_778_840_320_parameters() -> None:
     cfg = ScratchConfig(
-        architecture="scratch", context_length=4096, embedding_dim=1280, n_heads=20, n_kv_heads=5,
+        architecture="scratch", context_length=4096, embedding_dim=1280, n_heads=20, n_kv_heads=5, # pyright: ignore[reportCallIssue]
         n_transformer_layers=40, ffn_dim=3584, vocab_size=50304, tokenizer_vocab_size=50257, attention_impl="sdpa",
     )
     with torch.device("meta"):
