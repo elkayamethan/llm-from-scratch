@@ -30,3 +30,4 @@ namespaces = false
 prepare-fineweb-edu = "cli.prepare_fineweb_edu:main"
 prepare-tulutalk = "cli.prepare_tulutalk:main"
 train = "cli.train:main"
+sample = "cli.sample:main"
