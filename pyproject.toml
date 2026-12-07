@@ -19,6 +19,7 @@ dependencies = [
 data = ["pyarrow>=23", "huggingface_hub>=0.27"]
 dev = ["pytest>=9"]
 eval = ["lm-eval[ifeval]==0.4.13"]
+chess = ["chess>=1.11"]
 
 [tool.setuptools]
 package-dir = {"" = "src"}
@@ -30,6 +31,7 @@ namespaces = false
 [project.scripts]
 prepare-fineweb-edu = "cli.prepare_fineweb_edu:main"
 prepare-tulutalk = "cli.prepare_tulutalk:main"
+prepare-lichess = "cli.prepare_lichess:main"
 train = "cli.train:main"
 sample = "cli.sample:main"
 eval-lm = "cli.eval_lm:main"
