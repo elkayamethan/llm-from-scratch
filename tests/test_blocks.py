@@ -4,7 +4,7 @@ import torch
 import torch.nn.functional as F
 
 from torch import Tensor
-from architecture.blocks.attention import GroupedQueryAttention
+from architecture.blocks.attention import GroupedQueryAttention, RelativeAttention
 from architecture.blocks.feedforward import SwiGLU
 from architecture.blocks.normalization import RMSNorm
 from architecture.blocks.positional import RotaryEmbedding
@@ -222,3 +222,61 @@ def test_document_masked_attention_runs_on_the_memory_efficient_kernel() -> None
         out = attention(x, document_causal_mask(idx, 50256))
         out.float().sum().backward()
     assert x.grad is not None and torch.isfinite(x.grad).all()
+
+
+def _relative() -> RelativeAttention:
+    torch.manual_seed(0)
+    attention = RelativeAttention(32, 4, 6)
+    with torch.no_grad():
+        attention.q_norm.weight.uniform_(0.5, 1.5)
+        attention.k_norm.weight.uniform_(0.5, 1.5)
+    return attention
+
+
+def test_relative_attention_matches_the_shaw_formula() -> None:
+    attn = _relative()
+    x = torch.randn(2, 6, 32)
+    split = lambda t: t.view(2, 6, 4, 8).transpose(1, 2)
+    q = attn.q_norm(split(attn.W_q(x)))
+    k = attn.k_norm(split(attn.W_k(x)))
+    v = split(attn.W_v(x))
+    q_ij = q[:, :, :, None, :] + attn.pos_q
+    k_ij = k[:, :, None, :, :] + attn.pos_k
+    v_ij = v[:, :, None, :, :] + attn.pos_v
+    weights = torch.softmax((q_ij * k_ij).sum(-1) / math.sqrt(8), dim=-1)
+    context = (weights[..., None] * v_ij).sum(dim=3).transpose(1, 2).reshape(2, 6, 32)
+    assert torch.allclose(attn(x), attn.final_proj(context), atol=1e-5)
+
+
+def test_relative_attention_position_comes_only_from_the_position_vectors() -> None:
+    attn = _relative()
+    x, perm = torch.randn(1, 6, 32), torch.tensor([3, 0, 5, 1, 4, 2])
+    assert not torch.allclose(attn(x)[:, perm], attn(x[:, perm]), atol=1e-4)
+    with torch.no_grad():
+        for p in (attn.pos_q, attn.pos_k, attn.pos_v):
+            p.zero_()
+    assert torch.allclose(attn(x)[:, perm], attn(x[:, perm]), atol=1e-5)
+
+
+def test_relative_attention_is_bidirectional() -> None:
+    attn = _relative()
+    x = torch.randn(1, 6, 32)
+    y = x.clone()
+    y[:, -1] += 1.0
+    assert not torch.allclose(attn(x)[:, 0], attn(y)[:, 0])
+
+
+def test_relative_attention_parameters_and_length_check() -> None:
+    attn = RelativeAttention(32, 4, 6)
+    shapes = {name: tuple(p.shape) for name, p in attn.named_parameters()}
+    assert shapes["pos_q"] == shapes["pos_k"] == shapes["pos_v"] == (6, 6, 8)
+    assert not any(name.endswith("bias") for name in shapes)
+    with pytest.raises(ValueError, match="num_positions"):
+        attn(torch.randn(1, 5, 32))
+
+
+def test_relative_attention_runs_under_bf16_autocast() -> None:
+    attn = _relative()
+    with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+        out = attn(torch.randn(2, 6, 32))
+    assert out.dtype == torch.bfloat16 and torch.isfinite(out.float()).all()
