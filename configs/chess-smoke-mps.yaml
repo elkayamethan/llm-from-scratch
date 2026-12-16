@@ -1,0 +1,37 @@
+run_name: chess-smoke
+seed: 42
+data_dir: datasets/lichess-smoke
+checkpoint_dir: checkpoints
+resume_from: null
+device: null
+num_workers: 0
+pin_memory: false
+keep_last: 3
+model:
+  architecture: chess
+  context_length: 67
+  embedding_dim: 128
+  n_heads: 4
+  n_transformer_layers: 4
+  ffn_dim: 384
+  vocab_size: 139
+  value_bins: 127
+  norm_eps: 1.0e-6
+  attention_impl: manual
+training:
+  n_epochs: 1
+  batch_size: 256
+  grad_accum_steps: 1
+  max_lr: 1.0e-3
+  min_lr: 1.0e-4
+  warmup_steps: 20
+  weight_decay: 0.1
+  grad_clip_norm: 1.0
+  betas: [0.9, 0.95]
+  eps: 1.0e-8
+  use_bf16: true
+  compile: false
+  eval_freq: 50
+  eval_batches: 8
+  checkpoint_freq: 100
+  log_freq: 10

@@ -1,6 +1,6 @@
 from pydantic import Field, BaseModel, ConfigDict, Discriminator, Tag, model_validator
 from typing import Annotated, Any, Literal
-from common.config.schemas.transformer import GPT2TransformerConfig, ScratchTransformerConfig
+from common.config.schemas.transformer import ChessTransformerConfig, GPT2TransformerConfig, ScratchTransformerConfig
 
 
 class ArchitectureConfig(BaseModel):
@@ -35,6 +35,20 @@ class ScratchConfig(ScratchTransformerConfig, ArchitectureConfig):
         return self
 
 
+class ChessConfig(ChessTransformerConfig, ArchitectureConfig):
+    """Configuration of a chess value network: vocab_size is the board token vocabulary, context_length the board token count"""
+
+    architecture: Literal["chess"] = "chess"
+    value_bins: int = Field(gt=1, default=127)
+
+    @model_validator(mode="after")
+    def check_value_bins(self) -> "ChessConfig":
+        if self.value_bins % 2 == 0:
+            raise ValueError(f"value_bins must be odd (0.5 should sit at a bin's center), received: {self.value_bins}")
+
+        return self
+
+
 def _architecture_of(value: Any) -> str:
     """Returns the architecture tag of a model config or of its dump (dumps written before the tag existed are GPT2)"""
     if isinstance(value, dict):
@@ -43,6 +57,6 @@ def _architecture_of(value: Any) -> str:
 
 
 ModelConfig = Annotated[
-    Annotated[GPTConfig, Tag("gpt2")] | Annotated[ScratchConfig, Tag("scratch")],
+    Annotated[GPTConfig, Tag("gpt2")] | Annotated[ScratchConfig, Tag("scratch")] | Annotated[ChessConfig, Tag("chess")],
     Discriminator(_architecture_of),
 ]

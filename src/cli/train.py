@@ -10,11 +10,12 @@ from torch.multiprocessing.spawn import spawn
 from torch import nn
 from common.distributed import is_main_process, setup, cleanup, set_master_address, rank_and_world_size, wrap_model
 from common.config import load_config
-from common.config.schemas import GPTConfig, RunConfig, ScratchConfig
+from common.config.schemas import RunConfig, ScratchConfig, ChessConfig, ModelConfig
 from common.device import resolve_device, supports_bf16
 from common.types import History
 from common.checkpoint import load_checkpoint, save_checkpoint, stored_run_config
 from data import PretrainingDataset, create_dataloaders, SFTDataset
+from data.board import BOARD_FORMAT, BoardDataset
 from architecture.models import build_model, Scratch
 from training import param_groups, train
 
@@ -76,7 +77,7 @@ def _check_resumable(state: dict, cfg: RunConfig) -> None:
         raise ValueError(f"checkpoint and config must agree outside the host-specific fields, received: {_format_diff(diff)}")
 
 
-def _check_initializable(state: dict, cfg: RunConfig) -> GPTConfig | ScratchConfig:
+def _check_initializable(state: dict, cfg: RunConfig) -> ModelConfig:
     """
     Returns the checkpoint's model config, after checking it describes the same network as cfg.model
 
@@ -110,34 +111,57 @@ def _prune_checkpoints(run_dir: Path, keep_last: int) -> None:
 
 
 def _load_meta(data_dir: Path) -> dict:
-    """Returns the dataset's meta.json, after checking that the token dtype is uint16"""
+    """Returns the dataset's meta.json, after checking that the token dtype is either uint8 for chess boards or uint16 for text"""
     
     meta_path = data_dir / "meta.json"
     if not meta_path.is_file():
         raise FileNotFoundError(f"data_dir must contain meta.json, received: {data_dir}")
 
     meta: dict = json.loads(meta_path.read_text(encoding="utf-8"))
-    if meta.get("dtype") != "uint16":
-        raise ValueError(f"meta.json dtype must be 'uint16', received: {meta.get('dtype')}")
+    expected_dtype = "uint8" if meta.get("format") == BOARD_FORMAT else "uint16"
+    if meta.get("dtype") != expected_dtype:
+        raise ValueError(f"meta.json dtype must be '{expected_dtype}', received: {meta.get('dtype')}")
 
     return meta
 
 
-def _check_data(model_cfg: GPTConfig | ScratchConfig, meta: dict) -> None:
+def _check_board(model_cfg: ChessConfig, meta: dict) -> None:
     """
-    Raises unless every token id the dataset can contain is a class the model predicts.
+    Raises unless the model expects the same board tokens and vocabulary the dataset was encoded with.
 
+    Note: raises unless the values are of dtype float32.
+    """
+
+    if model_cfg.context_length != meta["board_tokens"]:
+        raise ValueError(f"model.context_length must equal the dataset board_tokens, received: model.context_length={model_cfg.context_length}, meta.board_tokens={meta['board_tokens']}")
+    if model_cfg.vocab_size != meta["board_vocab"]:
+        raise ValueError(f"model.vocab_size must equal the dataset board_vocab, received: model.vocab_size={model_cfg.vocab_size}, meta.board_vocab={meta['board_vocab']}")
+    if meta.get("value_dtype") != "float32":
+        raise ValueError(f"meta.json value_dtype must be 'float32', received: {meta.get('value_dtype')}")
+
+
+def _check_data(model_cfg: ModelConfig, meta: dict) -> None:
+    """
+    Raises unless the model can train on the dataset (chess model - board encoding, other - predicts every token id the dataset may contain).
+
+    Note: board-value data and a chess model go only with each other.
     Note: SFT data also needs a Scratch model whose document_end_id is the data's eot_id.
     Note: meta.json without a 'format' is a token stream.
     """
-    
+
+    data_format = meta.get("format", "tokens")
+    if (data_format == BOARD_FORMAT) != isinstance(model_cfg, ChessConfig):
+        raise ValueError(f"board-value data and a chess model must be together, received: {type(model_cfg).__name__} with meta.json format '{data_format}'")
+    if isinstance(model_cfg, ChessConfig):
+        _check_board(model_cfg, meta)
+        return
+
     if isinstance(model_cfg, ScratchConfig):
         if model_cfg.tokenizer_vocab_size != meta["vocab_size"]:
             raise ValueError(f"model.tokenizer_vocab_size must equal the dataset vocab_size, received: model.tokenizer_vocab_size={model_cfg.tokenizer_vocab_size}, meta.vocab_size={meta['vocab_size']}")
     elif model_cfg.vocab_size < meta["vocab_size"]:
         raise ValueError(f"Model vocabulary size must be >= the dataset vocabulary size, received: model.vocab_size={model_cfg.vocab_size}, meta.vocab_size={meta['vocab_size']}")
 
-    data_format = meta.get("format", "tokens")
     if data_format == "tokens":
         return
     if data_format != "sft":
@@ -150,8 +174,14 @@ def _check_data(model_cfg: GPTConfig | ScratchConfig, meta: dict) -> None:
         raise ValueError(f"meta.json mask_dtype must be 'uint8', received: {meta.get('mask_dtype')}")
 
 
-def _datasets(cfg: RunConfig, meta: dict) -> tuple[PretrainingDataset | SFTDataset, PretrainingDataset | SFTDataset]:
-    """Returns (train, val) for the dataset's format: stride-context_length windows of a token stream, or SFT conversations packed into rows of context_length + 1"""
+def _datasets(cfg: RunConfig, meta: dict) -> tuple[PretrainingDataset | SFTDataset | BoardDataset, PretrainingDataset | SFTDataset | BoardDataset]:
+    """Returns (train, val) for the dataset's format: (board, value bin) positions, stride-context_length windows of a token stream, or SFT conversations packed into rows of context_length + 1"""
+
+    if isinstance(cfg.model, ChessConfig):
+        return (
+            BoardDataset.from_dir(cfg.data_dir, "train", bins=cfg.model.value_bins),
+            BoardDataset.from_dir(cfg.data_dir, "val", bins=cfg.model.value_bins),
+        )
 
     if meta.get("format") == "sft":
         row_length, end_id = cfg.model.context_length + 1, meta["eot_id"]

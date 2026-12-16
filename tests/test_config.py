@@ -7,7 +7,7 @@ from pydantic import ValidationError
 
 from architecture.models import build_model
 from common.config import load_config
-from common.config.schemas import CONFIG_REGISTRY, ScratchConfig, GPTConfig, RunConfig, TrainingConfig, config_class
+from common.config.schemas import CONFIG_REGISTRY, ChessConfig, ChessTransformerConfig, ScratchConfig, GPTConfig, RunConfig, TrainingConfig, config_class
 from common.paths import CONFIGS_DIR
 
 
@@ -179,3 +179,22 @@ def test_scratch_780m_sft_config() -> None:
     assert t.n_epochs == 3 and t.world_size == 8
     assert t.batch_size * t.grad_accum_steps * t.world_size * cfg.model.context_length == 2**17
     assert (t.eval_batches * t.batch_size) % (t.world_size * t.batch_size) == 0 and t.eval_batches * t.batch_size <= 955
+
+
+def test_registry_has_chess_configs() -> None:
+    assert config_class("ChessConfig") is ChessConfig and config_class("ChessTransformerConfig") is ChessTransformerConfig
+
+
+@pytest.mark.parametrize("name", ["chess-smoke-mps.yaml", "chess-10m-lichess.yaml"])
+def test_chess_configs_load(name: str) -> None:
+    cfg = load_config(CONFIGS_DIR / name, RunConfig)
+    assert isinstance(cfg.model, ChessConfig) and cfg.model.context_length == 67 and cfg.model.vocab_size == 139
+
+
+def test_chess_10m_run_config() -> None:
+    cfg = load_config(CONFIGS_DIR / "chess-10m-lichess.yaml", RunConfig)
+    t = cfg.training
+    assert t.world_size * t.batch_size * t.grad_accum_steps == 8192
+    assert (t.eval_batches * t.batch_size) % t.world_size == 0
+    with torch.device("meta"):
+        assert sum(p.numel() for p in build_model(cfg.model).parameters()) == 10_336_256

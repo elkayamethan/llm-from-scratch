@@ -8,7 +8,7 @@ from torch.optim import AdamW
 
 from architecture.models import GPT, Scratch
 from common.checkpoint import save_checkpoint
-from common.config.schemas import GPTConfig, RunConfig, ScratchConfig, TrainingConfig
+from common.config.schemas import ChessConfig, GPTConfig, RunConfig, ScratchConfig, TrainingConfig
 from data.tokenizer import ChatMLTokenizer, GPT2Tokenizer
 from inference import load_model, tokenizer_for
 from training import param_groups
@@ -79,3 +79,10 @@ def test_tokenizer_for_rejects_a_vocabulary_no_tokenizer_has(tiny_model_cfg: GPT
         tokenizer_for(_scratch(vocab_size=50304, tokenizer_vocab_size=50258))
     with pytest.raises(ValueError, match="vocab_size must be >= 50257 to hold GPT-2's tokens, received: 64"):
         tokenizer_for(tiny_model_cfg)
+
+
+def test_tokenizer_for_rejects_a_chess_model() -> None:
+    cfg = ChessConfig(architecture="chess", context_length=67, embedding_dim=32, n_heads=4, n_transformer_layers=2,
+                      ffn_dim=64, vocab_size=139, attention_impl="manual")
+    with pytest.raises(ValueError, match="cfg must be a text model, not a chess model, received: ChessConfig"):
+        tokenizer_for(cfg)

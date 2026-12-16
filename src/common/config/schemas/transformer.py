@@ -51,3 +51,17 @@ class ScratchTransformerConfig(AttentionConfig):
             raise ValueError(f"n_heads must be divisible by n_kv_heads, received: n_heads={self.n_heads}, n_kv_heads={self.n_kv_heads}")
 
         return self
+
+
+class ChessTransformerConfig(AttentionConfig):
+    """Configuration of a chess transformer block"""
+
+    ffn_dim: int = Field(gt=0)
+    norm_eps: float = Field(gt=0, default=1e-6)
+
+    @model_validator(mode="after")
+    def check_attention_impl(self) -> "ChessTransformerConfig":
+        if self.attention_impl != "manual":
+            raise ValueError(f"attention_impl must be 'manual', relative attention has no SDPA path, received: {self.attention_impl}")
+
+        return self

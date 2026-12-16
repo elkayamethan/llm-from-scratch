@@ -1,12 +1,12 @@
 from pydantic import BaseModel
 
-from common.config.schemas.architecture import GPTConfig, ScratchConfig, ModelConfig
-from common.config.schemas.transformer import GPT2TransformerConfig, ScratchTransformerConfig
+from common.config.schemas.architecture import ChessConfig, GPTConfig, ScratchConfig, ModelConfig
+from common.config.schemas.transformer import ChessTransformerConfig, GPT2TransformerConfig, ScratchTransformerConfig
 from common.config.schemas.training import TrainingConfig
 from common.config.schemas.run import RunConfig
 
 CONFIG_REGISTRY: dict[str, type[BaseModel]] = {
-    cls.__name__: cls for cls in (GPTConfig, ScratchConfig, GPT2TransformerConfig, ScratchTransformerConfig, TrainingConfig, RunConfig)
+    cls.__name__: cls for cls in (GPTConfig, ScratchConfig, ChessConfig, GPT2TransformerConfig, ScratchTransformerConfig, ChessTransformerConfig, TrainingConfig, RunConfig)
 }
 
 
@@ -24,6 +24,8 @@ __all__ = [
     "GPT2TransformerConfig",
     "ScratchConfig",
     "ScratchTransformerConfig",
+    "ChessConfig",
+    "ChessTransformerConfig",
     "ModelConfig",
     "TrainingConfig",
     "RunConfig",

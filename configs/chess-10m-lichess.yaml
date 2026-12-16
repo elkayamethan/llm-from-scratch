@@ -1,0 +1,38 @@
+run_name: chess-10m-lichess
+seed: 42
+data_dir: datasets/lichess-elo2000
+checkpoint_dir: checkpoints
+resume_from: null
+device: null
+num_workers: 8
+pin_memory: true
+keep_last: 3
+model:
+  architecture: chess
+  context_length: 67
+  embedding_dim: 256
+  n_heads: 8
+  n_transformer_layers: 8
+  ffn_dim: 768
+  vocab_size: 139
+  value_bins: 127
+  norm_eps: 1.0e-6
+  attention_impl: manual
+training:
+  n_epochs: 3
+  world_size: 8
+  batch_size: 1024
+  grad_accum_steps: 1
+  max_lr: 1.0e-3
+  min_lr: 1.0e-4
+  warmup_steps: 2000
+  weight_decay: 0.1
+  grad_clip_norm: 1.0
+  betas: [0.9, 0.95]
+  eps: 1.0e-8
+  use_bf16: true
+  compile: true
+  eval_freq: 2000
+  eval_batches: 32
+  checkpoint_freq: 10000
+  log_freq: 100

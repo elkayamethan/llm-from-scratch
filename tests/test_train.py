@@ -1,23 +1,26 @@
 import json
+import math
 import shutil
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 import torch
 import yaml
 from pydantic import TypeAdapter
 from torch.utils.data import DataLoader
 
-from architecture.models import GPT, Scratch, build_model
+from architecture.models import GPT, ChessNet, Scratch, build_model
 from cli.prepare_fineweb_edu import write_splits
 from cli.prepare_tulutalk import prepare
-from cli.train import _check_data, _check_fresh_run_dir, _check_initializable, _check_resumable, _datasets, _prune_checkpoints, main
+from cli.train import _check_data, _check_fresh_run_dir, _check_initializable, _check_resumable, _datasets, _load_meta, _prune_checkpoints, main
 from common.checkpoint import load_checkpoint
 from common.config import load_config
-from common.config.schemas import GPTConfig, ModelConfig, RunConfig, ScratchConfig
+from common.config.schemas import ChessConfig, GPTConfig, ModelConfig, RunConfig, ScratchConfig
 from common.paths import CONFIGS_DIR
 from data import SFTDataset
+from data.board import BoardDataset, write_board_meta, write_board_split
 from training.loss import dataloader_loss
 from training.trainer import _as_eval_loader
 
@@ -387,3 +390,79 @@ def test_fine_tuning_starts_from_the_pretrained_weights_and_resumes_exactly(tmp_
     assert resumed_state["history"]["lr"] == state["history"]["lr"]
     for (name, a), (_, b) in zip(net.named_parameters(), resumed.named_parameters()):
         assert torch.equal(a, b), name
+
+
+def _chess_model(**overrides: Any) -> dict[str, Any]:
+    return {"architecture": "chess", "context_length": 67, "embedding_dim": 32, "n_heads": 4, "n_transformer_layers": 2,
+            "ffn_dim": 64, "vocab_size": 139, "value_bins": 15, "attention_impl": "manual"} | overrides
+
+
+def _write_board_data(data_dir: Path) -> None:
+    rng = np.random.default_rng(0)
+    for split, n in (("train", 120), ("val", 40)):
+        write_board_split(data_dir, split, [(rng.integers(0, 139, (n, 67), dtype=np.uint8), rng.random(n, dtype=np.float32))])
+    write_board_meta(data_dir, source="unit", train_positions=120, val_positions=40)
+
+
+_BOARD_META = {"format": "board-value", "dtype": "uint8", "value_dtype": "float32", "board_tokens": 67, "board_vocab": 139}
+
+
+def test_check_data_needs_the_board_encoding() -> None:
+    _check_data(ChessConfig(**_chess_model()), _BOARD_META)
+    with pytest.raises(ValueError, match=r"model\.vocab_size=140, meta\.board_vocab=139"):
+        _check_data(ChessConfig(**_chess_model(vocab_size=140)), _BOARD_META)
+    with pytest.raises(ValueError, match=r"model\.context_length=66, meta\.board_tokens=67"):
+        _check_data(ChessConfig(**_chess_model(context_length=66)), _BOARD_META)
+    with pytest.raises(ValueError, match="meta.json value_dtype must be 'float32', received: float64"):
+        _check_data(ChessConfig(**_chess_model()), _BOARD_META | {"value_dtype": "float64"})
+
+
+def test_board_data_and_a_chess_model_go_only_together(tiny_model_cfg) -> None:
+    for model, meta in ((ChessConfig(**_chess_model()), {"vocab_size": 50257}), (ChessConfig(**_chess_model()), _SFT_META),
+                        (ScratchConfig(**_scratch_model()), _BOARD_META), (tiny_model_cfg, _BOARD_META)):
+        received = f"received: {type(model).__name__} with meta.json format '{meta.get('format', 'tokens')}'"
+        with pytest.raises(ValueError, match=f"board-value data and a chess model must be together, {received}"):
+            _check_data(model, meta)
+
+
+def test_load_meta_reads_boards_as_uint8(tmp_path: Path) -> None:
+    _write_board_data(tmp_path)
+    assert _load_meta(tmp_path)["dtype"] == "uint8"
+    meta_path = tmp_path / "meta.json"
+    meta_path.write_text(json.dumps(json.loads(meta_path.read_text()) | {"dtype": "uint16"}))
+    with pytest.raises(ValueError, match="meta.json dtype must be 'uint8', received: uint16"):
+        _load_meta(tmp_path)
+
+
+def test_datasets_reads_the_two_board_splits(tmp_path: Path) -> None:
+    _write_board_data(tmp_path / "data")
+    cfg = load_config(_write_config(tmp_path, "chess", _chess_model()), RunConfig)
+    train, val = _datasets(cfg, _load_meta(cfg.data_dir))
+    assert isinstance(train, BoardDataset) and isinstance(val, BoardDataset) and (len(train), len(val)) == (120, 40)
+
+
+def test_chess_config_rejects_a_text_dataset(tmp_path: Path) -> None:
+    docs = [f"Sample text number {i}, repeated words " * 8 for i in range(40)]
+    write_splits(docs, tmp_path / "data", val_tokens=400, num_workers=2, source="unit", shards=[])
+    with pytest.raises(ValueError, match="board-value data and a chess model must be together, received: ChessConfig with meta.json format 'tokens'"):
+        main(["--config", str(_write_config(tmp_path, "wrong", _chess_model()))])
+
+
+def test_chess_end_to_end_with_resume(tmp_path: Path) -> None:
+    _write_board_data(tmp_path / "data")
+    model = _chess_model()
+    main(["--config", str(_write_config(tmp_path, "chess", model, grad_accum_steps=2))])
+    run_dir = tmp_path / "ckpt" / "chess"
+    steps = sorted(run_dir.glob("step_*.pt"))
+    assert [p.name for p in steps] == ["step_000006.pt", "step_000012.pt"]
+    uninterrupted = tmp_path / "chess_uninterrupted.pt"
+    shutil.copy(run_dir / "final.pt", uninterrupted)
+
+    main(["--config", str(_write_config(tmp_path, "chess", model, resume_from=steps[0], grad_accum_steps=2))])
+    a, state_a = _load_final(uninterrupted, model)
+    b, state_b = _load_final(run_dir / "final.pt", model)
+    assert type(a) is ChessNet and state_a["global_step"] == state_b["global_step"] == 15
+    assert state_a["history"]["val_loss"][0] == pytest.approx(math.log(15), abs=1e-6)
+    assert state_a["history"]["lr"] == state_b["history"]["lr"]
+    for (name, pa), (_, pb) in zip(a.named_parameters(), b.named_parameters()):
+        assert torch.equal(pa, pb), name
