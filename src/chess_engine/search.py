@@ -7,14 +7,29 @@ from chess_engine.evaluator import Evaluator
 Mover = Callable[[chess.Board], chess.Move]
 
 
+def termination(board: chess.Board) -> str | None:
+    """Returns the rule that ends the game on board ('checkmate', 'stalemate', 'insufficient_material', 'threefold_repetition', 'fifty_moves'), otherwise None."""
+
+    if board.is_checkmate():
+        return "checkmate"
+    if board.is_stalemate():
+        return "stalemate"
+    if board.is_insufficient_material():
+        return "insufficient_material"
+    if board.is_repetition(3):
+        return "threefold_repetition"
+    if board.halfmove_clock >= 100:
+        return "fifty_moves"
+    return None
+
+
 def terminal_value(board: chess.Board) -> float | None:
     """Returns the value of the board for the side that just moved when the game is over, otherwise None."""
 
-    if board.is_checkmate():
-        return 1.0
-    if board.is_stalemate() or board.is_insufficient_material() or board.is_repetition(3) or board.halfmove_clock >= 100:
-        return 0.5
-    return None
+    rule = termination(board)
+    if rule is None:
+        return None
+    return 1.0 if rule == "checkmate" else 0.5
 
 
 def score_moves(board: chess.Board, evaluator: Evaluator, *, depth: int = 1) -> list[tuple[chess.Move, float]]:

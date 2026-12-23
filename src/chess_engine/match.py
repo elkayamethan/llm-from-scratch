@@ -2,7 +2,17 @@ import math
 import chess
 
 from collections.abc import Sequence
-from chess_engine.search import Mover, terminal_value
+from typing import NamedTuple
+from chess_engine.search import Mover, terminal_value, termination
+
+
+class GameRecord(NamedTuple):
+    """One finished game of a match."""
+
+    board: chess.Board
+    engine_white: bool
+    result: str
+    termination: str
 
 
 def play_game(white: Mover, black: Mover, board: chess.Board, *, max_plies: int = 400) -> str:
@@ -25,22 +35,18 @@ def play_game(white: Mover, black: Mover, board: chess.Board, *, max_plies: int 
     return "1/2-1/2"
 
 
-def play_match(engine: Mover, opponent: Mover, openings: Sequence[chess.Board], *, max_plies: int = 400) -> tuple[int, int, int]:
-    """Returns the engine's (wins, draws, losses) over two games per opening (one with each color)."""
+def play_match(engine: Mover, opponent: Mover, openings: Sequence[chess.Board], *, max_plies: int = 400) -> list[GameRecord]:
+    """Returns the games of the match, two per opening (white then black)"""
 
-    wins = draws = losses = 0
+    games = []
     for opening in openings:
         for engine_white in (True, False):
             white, black = (engine, opponent) if engine_white else (opponent, engine)
-            result = play_game(white, black, opening.copy(), max_plies=max_plies)
-            if result == "1/2-1/2":
-                draws += 1
-            elif (result == "1-0") == engine_white:
-                wins += 1
-            else:
-                losses += 1
+            board = opening.copy()
+            result = play_game(white, black, board, max_plies=max_plies)
+            games.append(GameRecord(board, engine_white, result, termination(board) or "max_plies"))
 
-    return wins, draws, losses
+    return games
 
 
 def _elo(score: float) -> float:

@@ -9,7 +9,7 @@ import torch
 from torch.optim import AdamW
 
 from architecture.models import GPT, ChessNet
-from chess_engine import ValueNetEvaluator, choose_move, load_value_net, run_uci, score_moves, terminal_value
+from chess_engine import ValueNetEvaluator, choose_move, load_value_net, run_uci, score_moves, terminal_value, termination
 from cli.chess_uci import main
 from common.checkpoint import save_checkpoint
 from common.config.schemas import ChessConfig, GPTConfig, RunConfig, TrainingConfig
@@ -44,6 +44,28 @@ def test_terminal_value_follows_the_rules() -> None:
     assert terminal_value(chess.Board("k7/8/1K6/8/8/8/8/8 b - - 0 1")) == 0.5
     assert terminal_value(chess.Board("k7/8/1K6/8/8/8/8/7Q b - - 100 80")) == 0.5
     assert terminal_value(chess.Board("k7/8/1K6/8/8/8/8/7Q b - - 99 80")) is None
+
+
+@pytest.mark.parametrize("fen, rule", [
+    ("R5k1/5ppp/8/8/8/8/5PPP/6K1 b - - 100 80", "checkmate"),
+    ("k7/2Q5/1K6/8/8/8/8/8 b - - 1 1", "stalemate"),
+    ("k7/8/1K6/8/8/8/8/8 b - - 0 1", "insufficient_material"),
+    ("k7/8/1K6/8/8/8/8/7Q b - - 100 80", "fifty_moves"),
+    ("k7/8/1K6/8/8/8/8/7Q b - - 99 80", None),
+])
+def test_termination_names_the_rule_that_ends_the_game(fen: str, rule: str | None) -> None:
+    """A mate on the 100th halfmove is a mate, not a fifty-move draw."""
+    assert termination(chess.Board(fen)) == rule
+
+
+def test_termination_names_a_repetition_at_its_third_occurrence() -> None:
+    board = chess.Board()
+    for uci in ["g1f3", "g8f6", "f3g1", "f6g8"]:
+        board.push_uci(uci)
+    assert termination(board) is None
+    for uci in ["g1f3", "g8f6", "f3g1", "f6g8"]:
+        board.push_uci(uci)
+    assert termination(board) == "threefold_repetition"
 
 
 def test_mate_in_one_is_played_without_the_evaluator() -> None:
