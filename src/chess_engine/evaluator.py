@@ -4,7 +4,7 @@ from torch import Tensor
 from collections.abc import Sequence
 from typing import Protocol
 from architecture.models import ChessNet
-from data.board import bin_centers, encode_fen
+from data.board import bin_centers, encode_fen, outcome_bins
 
 
 class Evaluator(Protocol):
@@ -25,6 +25,7 @@ class ValueNetEvaluator:
 
         self.device = next(self.model.parameters()).device
         self.bin_centers = bin_centers(self.model.value_head.out_features).to(self.device)
+        self.outcome_bins = outcome_bins(self.model.value_head.out_features).to(self.device)
 
 
     @torch.no_grad()
@@ -35,12 +36,18 @@ class ValueNetEvaluator:
         Note: the win probability is the expected value over all bins.
         """
 
-        logits: Tensor = self.model(idx)
-        logits = logits.squeeze(dim=-2).float()
-        probabilities = torch.softmax(logits, dim=-1)
-        expectation = probabilities @ self.bin_centers
+        return self.predict(idx)[0]
 
-        return expectation
+
+    @torch.no_grad()
+    def predict(self, idx: Tensor) -> tuple[Tensor, Tensor]:
+        """Returns (for the side to move in each position) the win probability (n,) and the loss/draw/win probabilities (n, 3)."""
+
+        logits: Tensor = self.model(idx)
+        probabilities = torch.softmax(logits.squeeze(dim=-2).float(), dim=-1)
+        outcomes = probabilities[:, self.outcome_bins]
+
+        return probabilities @ self.bin_centers, outcomes / outcomes.sum(dim=-1, keepdim=True)
 
 
     def __call__(self, fens: Sequence[str]) -> list[float]:
