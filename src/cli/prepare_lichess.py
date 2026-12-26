@@ -21,6 +21,7 @@ from typing import NamedTuple
 from huggingface_hub import HfApi, hf_hub_download
 from pyarrow import parquet
 
+from common.parts import check_parts, file_sha256, part_path, save_part
 from common.paths import DATASETS_DIR
 from data.board import BOARD_TOKENS, encode_fen, write_board_split, write_board_meta
 
@@ -269,12 +270,6 @@ def _init_worker(puzzles: PuzzlePrefixes | None) -> None:
     _puzzles = puzzles
 
 
-def _part_path(parts: Path, index: int) -> Path:
-    """Returns the part file of source 'index'"""
-
-    return parts / f"{index:06d}.npz"
-
-
 def _convert_part(
     task: tuple[int, str],
     *,
@@ -299,41 +294,14 @@ def _convert_part(
             if not keep_shards:
                 path.unlink(missing_ok=True)
 
-    final = _part_path(parts, index)
-    tmp = final.with_suffix(".tmp")
-    try:
-        with open(tmp, "wb") as f:
-            np.savez(
-                f,
-                train_boards=shard.train[0],
-                train_values=shard.train[1],
-                val_boards=shard.val[0],
-                val_values=shard.val[1],
-                counts=np.array([getattr(shard, name) for name in _COUNTS], dtype=np.int64),
-            )
-        os.replace(tmp, final)
-    finally:
-        tmp.unlink(missing_ok=True)
-
-
-def _check_parts(parts: Path, settings: dict) -> None:
-    """Starts parts with a settings.json, or checks that a rerun keeps the settings the parts were converted with"""
-
-    parts.mkdir(parents=True, exist_ok=True)
-    path = parts / "settings.json"
-    if path.exists():
-        stored = json.loads(path.read_text(encoding="utf-8"))
-        changed = sorted(key for key in stored.keys() | settings.keys() if stored.get(key) != settings.get(key))
-        if changed:
-            raise ValueError(f"a rerun must keep the settings of the parts in {parts}, received: {changed}")
-    else:
-        path.write_text(json.dumps(settings), encoding="utf-8")
-
-
-def _sha256(path: Path) -> str:
-    """Returns the sha256 hex digest of a file"""
-
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    save_part(
+        part_path(parts, index),
+        train_boards=shard.train[0],
+        train_values=shard.train[1],
+        val_boards=shard.val[0],
+        val_values=shard.val[1],
+        counts=np.array([getattr(shard, name) for name in _COUNTS], dtype=np.int64),
+    )
 
 
 def prepare(
@@ -375,12 +343,12 @@ def prepare(
         "min_seconds": min_seconds,
         "positions_per_game": positions_per_game,
         "val_per_mille": val_per_mille,
-        "puzzles_sha256": None if puzzles is None else _sha256(puzzles),
+        "puzzles_sha256": None if puzzles is None else file_sha256(puzzles),
     }
-    _check_parts(parts, settings)
+    check_parts(parts, settings)
 
     prefixes = None if puzzles is None else puzzle_prefixes(puzzles)
-    pending = [(i, source) for i, source in enumerate(sources) if not _part_path(parts, i).exists()]
+    pending = [(i, source) for i, source in enumerate(sources) if not part_path(parts, i).exists()]
     convert = partial(
         _convert_part,
         parts=parts,
@@ -400,7 +368,7 @@ def prepare(
     def chunks(split: str) -> Iterator[tuple[np.ndarray, np.ndarray]]:
         nonlocal counts
         for i in range(len(sources)):
-            with np.load(_part_path(parts, i)) as part:
+            with np.load(part_path(parts, i)) as part:
                 if split == "train":
                     counts += part["counts"]
                 yield part[f"{split}_boards"], part[f"{split}_values"]
