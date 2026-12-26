@@ -198,3 +198,12 @@ def test_chess_10m_run_config() -> None:
     assert (t.eval_batches * t.batch_size) % t.world_size == 0
     with torch.device("meta"):
         assert sum(p.numel() for p in build_model(cfg.model).parameters()) == 10_336_256
+
+
+def test_the_lookahead_run_fine_tunes_the_lichess_model() -> None:
+    stage_1 = load_config(CONFIGS_DIR / "chess-10m-lichess.yaml", RunConfig)
+    cfg = load_config(CONFIGS_DIR / "chess-10m-lichess-lookahead.yaml", RunConfig)
+    assert cfg.init_from == stage_1.checkpoint_dir / stage_1.run_name / "final.pt" and cfg.model == stage_1.model
+    assert cfg.run_name != stage_1.run_name and cfg.data_dir != stage_1.data_dir
+    t = cfg.training
+    assert t.batch_size * t.grad_accum_steps * t.world_size == 8192 and (t.n_epochs, t.max_lr, t.min_lr) == (1, 3e-4, 3e-5)
