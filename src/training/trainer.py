@@ -9,12 +9,12 @@ from torch.utils.data import DataLoader, Subset
 from torch.optim import Optimizer
 from torch.nn.parallel import DistributedDataParallel
 from common.types import History
-from data import ResumableSampler, IGNORE_INDEX
+from data import ResumableSampler
 from common.config.schemas import TrainingConfig
 from common.device import supports_bf16
 from common import distributed
 from training.schedule import lr_at_step
-from training.loss import batch_loss, dataloader_loss
+from training.loss import batch_loss, count_targets, dataloader_loss
 
 
 def _check_distributed(model: nn.Module, sampler: ResumableSampler, cfg: TrainingConfig, *, rank: int, world_size: int) -> None:
@@ -241,7 +241,7 @@ def train(
             for _ in range(cfg.grad_accum_steps):
                 x,y = next(batches)
                 micro_batches.append((x.to(device, non_blocking=x.is_pinned()), y.to(device, non_blocking=y.is_pinned())))
-            target_count = distributed.all_reduce_sum_(torch.stack([(y != IGNORE_INDEX).sum() for _, y in micro_batches]).sum())
+            target_count = distributed.all_reduce_sum_(torch.stack([count_targets(y) for _, y in micro_batches]).sum())
             scale = world_size / target_count.clamp_min(1)
             for micro_step, (x,y) in enumerate(micro_batches):
                 defer_sync = world_size > 1 and micro_step < cfg.grad_accum_steps - 1
@@ -250,7 +250,7 @@ def train(
                         loss = batch_loss(model, x, y, reduction="sum") * scale
                     loss.backward()
                 loss_acc += loss.detach()
-                tokens_since_log += y.numel()
+                tokens_since_log += y.shape[:2].numel()
 
             total_norm = nn.utils.get_total_norm([p.grad for p in model.parameters() if p.grad is not None])
             if cfg.grad_clip_norm is not None:

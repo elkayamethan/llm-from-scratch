@@ -6,7 +6,8 @@ import pytest
 import torch
 from torch.utils.data import DataLoader
 
-from data.board import BoardDataset, bin_centers, encode_fen, load_board_meta, value_bins, write_board_meta, write_board_split
+from data.board import (BoardDataset, bin_centers, encode_fen, load_board_meta, outcome_bins, result_outcomes, value_bins, write_board_meta,
+                        write_board_split)
 
 FENS = [
     "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
@@ -68,3 +69,27 @@ def test_board_dataset_and_meta_reject_bad_inputs(tmp_path: Path) -> None:
     (tmp_path / "meta.json").write_text(json.dumps({"format": "tokens"}))
     with pytest.raises(ValueError, match="format must be 'board-value'"):
         load_board_meta(tmp_path)
+
+
+def test_results_become_loss_draw_win_outcomes() -> None:
+    assert outcome_bins(127).tolist() == [0, 63, 126] and outcome_bins(15).tolist() == [0, 7, 14]
+    outcomes = result_outcomes(np.array([1.0, 0.0, 0.5], dtype=np.float32))
+    assert outcomes.dtype == np.float32 and outcomes.tolist() == [[0, 0, 1], [1, 0, 0], [0, 1, 0]]
+    with pytest.raises(ValueError, match=r"results must be 0, 0.5 or 1, received: \[0.25\]"):
+        result_outcomes(np.array([1.0, 0.25]))
+
+
+def test_outcome_labels_are_read_as_probabilities_over_the_bins(tmp_path: Path) -> None:
+    boards = np.array([encode_fen(f) for f in FENS], dtype=np.uint8)
+    outcomes = np.array([[0.2, 0.3, 0.5], [0, 0, 1], [1, 0, 0], [0, 1, 0], [0.6, 0.1, 0.3]], dtype=np.float32)
+    assert write_board_split(tmp_path, "train", [(boards[:2], outcomes[:2]), (boards[2:], outcomes[2:])], labels="outcomes") == 5
+    assert write_board_meta(tmp_path, source="unit", train_positions=5, val_positions=0, labels="outcomes")["labels"] == "outcomes"
+    assert (tmp_path / "train_outcomes.bin").stat().st_size == 5 * 3 * 4 and not (tmp_path / "train_values.bin").exists()
+    ds = BoardDataset.from_dir(tmp_path, "train", bins=127, labels="outcomes")
+    xb, yb = next(iter(DataLoader(ds, batch_size=5)))
+    assert len(ds) == 5 and np.array_equal(xb.numpy(), boards) and yb.shape == (5, 1, 127) and yb.dtype == torch.float32
+    assert np.array_equal(yb[:, 0, [0, 63, 126]].numpy(), outcomes) and torch.allclose(yb.sum(-1), torch.ones(5, 1))
+    with pytest.raises(ValueError, match="67 tokens per 3 outcomes"):
+        BoardDataset(torch.zeros(67 * 2, dtype=torch.uint8), torch.zeros(7), bins=127, labels="outcomes")
+    with pytest.raises(ValueError, match=r"chunks must be \(n, 67\) boards with n outcomes"):
+        write_board_split(tmp_path, "train", [(boards, outcomes[:, 0])], labels="outcomes")

@@ -138,6 +138,8 @@ def _check_board(model_cfg: ChessConfig, meta: dict) -> None:
         raise ValueError(f"model.vocab_size must equal the dataset board_vocab, received: model.vocab_size={model_cfg.vocab_size}, meta.board_vocab={meta['board_vocab']}")
     if meta.get("value_dtype") != "float32":
         raise ValueError(f"meta.json value_dtype must be 'float32', received: {meta.get('value_dtype')}")
+    if meta.get("labels", "values") not in ("values", "outcomes"):
+        raise ValueError(f"meta.json labels must be 'values' or 'outcomes', received: {meta['labels']}")
 
 
 def _check_data(model_cfg: ModelConfig, meta: dict) -> None:
@@ -178,9 +180,10 @@ def _datasets(cfg: RunConfig, meta: dict) -> tuple[PretrainingDataset | SFTDatas
     """Returns (train, val) for the dataset's format: (board, value bin) positions, stride-context_length windows of a token stream, or SFT conversations packed into rows of context_length + 1"""
 
     if isinstance(cfg.model, ChessConfig):
+        labels = meta.get("labels", "values")
         return (
-            BoardDataset.from_dir(cfg.data_dir, "train", bins=cfg.model.value_bins),
-            BoardDataset.from_dir(cfg.data_dir, "val", bins=cfg.model.value_bins),
+            BoardDataset.from_dir(cfg.data_dir, "train", bins=cfg.model.value_bins, labels=labels),
+            BoardDataset.from_dir(cfg.data_dir, "val", bins=cfg.model.value_bins, labels=labels),
         )
 
     if meta.get("format") == "sft":

@@ -20,7 +20,7 @@ from common.config import load_config
 from common.config.schemas import ChessConfig, GPTConfig, ModelConfig, RunConfig, ScratchConfig
 from common.paths import CONFIGS_DIR
 from data import SFTDataset
-from data.board import BoardDataset, write_board_meta, write_board_split
+from data.board import BoardDataset, result_outcomes, write_board_meta, write_board_split
 from training.loss import dataloader_loss
 from training.trainer import _as_eval_loader
 
@@ -466,3 +466,21 @@ def test_chess_end_to_end_with_resume(tmp_path: Path) -> None:
     assert state_a["history"]["lr"] == state_b["history"]["lr"]
     for (name, pa), (_, pb) in zip(a.named_parameters(), b.named_parameters()):
         assert torch.equal(pa, pb), name
+
+
+def test_check_data_accepts_values_and_outcomes_as_board_labels() -> None:
+    for meta in (_BOARD_META, _BOARD_META | {"labels": "values"}, _BOARD_META | {"labels": "outcomes"}):
+        _check_data(ChessConfig(**_chess_model()), meta)
+    with pytest.raises(ValueError, match="meta.json labels must be 'values' or 'outcomes', received: bins"):
+        _check_data(ChessConfig(**_chess_model()), _BOARD_META | {"labels": "bins"})
+
+
+def test_a_chess_run_trains_on_outcome_labels(tmp_path: Path) -> None:
+    rng = np.random.default_rng(0)
+    for split, n in (("train", 120), ("val", 40)):
+        outcomes = 0.5 * result_outcomes(rng.choice([0.0, 0.5, 1.0], n)) + 0.5 * rng.dirichlet(np.ones(3), n)
+        write_board_split(tmp_path / "data", split, [(rng.integers(0, 139, (n, 67), dtype=np.uint8), outcomes)], labels="outcomes")
+    write_board_meta(tmp_path / "data", source="unit", train_positions=120, val_positions=40, labels="outcomes")
+    main(["--config", str(_write_config(tmp_path, "chess", _chess_model()))])
+    history = torch.load(tmp_path / "ckpt" / "chess" / "final.pt")["history"]
+    assert history["val_loss"][0] == pytest.approx(math.log(15), abs=1e-4) and history["val_loss"][-1] < history["val_loss"][0]

@@ -1,14 +1,17 @@
+import itertools
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 from torch.optim import AdamW
 from torch.utils.data import Dataset
 
-from architecture.models import GPT
+from architecture.models import GPT, ChessNet
 from common.checkpoint import load_checkpoint, save_checkpoint
-from common.config.schemas import GPTConfig, RunConfig, TrainingConfig
+from common.config.schemas import ChessConfig, GPTConfig, RunConfig, TrainingConfig
 from data import IGNORE_INDEX, PretrainingDataset, SFTDataset
+from data.board import BoardDataset, result_outcomes
 from data.loader import create_dataloaders
 from training import param_groups, train
 from training.loss import batch_loss
@@ -206,3 +209,24 @@ def test_a_step_is_the_mean_over_every_supervised_target_of_its_micro_batches(ti
     for name, p in model.named_parameters():
         assert torch.allclose(p, expected[name], atol=1e-6), name
     assert not all(torch.allclose(p, mean_of_means[name], atol=1e-6) for name, p in model.named_parameters())
+
+
+def test_one_hot_outcomes_train_exactly_like_result_bins(tiny_train_cfg: TrainingConfig, monkeypatch: pytest.MonkeyPatch) -> None:
+    rng = np.random.default_rng(0)
+    boards = torch.from_numpy(rng.integers(0, 139, (64, 67), dtype=np.uint8)).flatten()
+    results = rng.choice([0.0, 0.5, 1.0], 64).astype(np.float32)
+    datasets = [BoardDataset(boards, torch.from_numpy(results), bins=15),
+                BoardDataset(boards, torch.from_numpy(result_outcomes(results)).flatten(), bins=15, labels="outcomes")]
+    histories = []
+    for dataset in datasets:
+        ticks = itertools.count()
+        monkeypatch.setattr("training.trainer.time.perf_counter", lambda: float(next(ticks)))
+        torch.manual_seed(1)
+        model = ChessNet(ChessConfig(architecture="chess", context_length=67, embedding_dim=32, n_heads=4, n_transformer_layers=2,
+                                     ffn_dim=64, vocab_size=139, value_bins=15, attention_impl="manual"))
+        loaders = create_dataloaders(dataset, dataset, batch_size=4, seed=5)
+        histories.append(train(model, *loaders, AdamW(param_groups(model, 0.1), lr=1e-3), tiny_train_cfg))
+    ids, outcomes = histories
+    assert ids["tokens_per_sec"] == outcomes["tokens_per_sec"] and ids["tokens_per_sec"][0] == 4 * 2 * 4
+    for key in ("train_loss", "val_loss", "step_loss", "grad_norm"):
+        assert outcomes[key] == pytest.approx(ids[key], rel=1e-5), key

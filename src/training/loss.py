@@ -8,6 +8,18 @@ from common.distributed import all_reduce_sum_
 from data import IGNORE_INDEX
 
 
+def count_targets(y: Tensor) -> Tensor:
+    """
+    Returns the number of supervised targets in y.
+    The class ids that are not IGNORE_INDEX, or every position of (batch, time, classes) probabilities.
+    """
+
+    if y.is_floating_point():
+        return torch.full((), y.shape[:2].numel(), device=y.device)
+
+    return (y != IGNORE_INDEX).sum()
+
+
 def batch_loss(
     model: nn.Module,
     x: Tensor,
@@ -15,10 +27,10 @@ def batch_loss(
     *,
     reduction: Literal["mean", "sum"] = "mean",
 ) -> Tensor:
-    """Cross-entropy of model(x) against y over the targets that are not IGNORE_INDEX"""
+    """Cross-entropy of model(x) against y (either class ids where IGNORE_INDEX is skipped, or (batch, time, classes) probabilities)"""
 
     logits = model(x)
-    return nn.functional.cross_entropy(logits.flatten(0,1), y.flatten(), reduction=reduction, ignore_index=IGNORE_INDEX)
+    return nn.functional.cross_entropy(logits.flatten(0, 1), y.flatten(0, 1), reduction=reduction, ignore_index=IGNORE_INDEX)
 
 
 @torch.no_grad()
@@ -51,7 +63,7 @@ def dataloader_loss(
                 x = x.to(device, non_blocking=x.is_pinned())
                 y = y.to(device, non_blocking=y.is_pinned())
                 loss_sum += batch_loss(model, x, y, reduction="sum")
-                target_count += (y != IGNORE_INDEX).sum()
+                target_count += count_targets(y)
 
         totals = all_reduce_sum_(torch.stack([loss_sum, target_count]))
         loss_total, targets_total = totals.tolist()
